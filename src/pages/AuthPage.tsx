@@ -44,7 +44,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthenticated }) => {
             Cubo Xadrez 3D
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Regras exatas do xadrez clássico nas 6 faces de um cubo (2 a 6 jogadores)
+            Xadrez espacial em Cubo 3D completo (14×14×14) para 2 a 6 jogadores
           </p>
         </div>
 

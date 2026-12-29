@@ -23,6 +23,8 @@ export interface Env {
 const MAX_GLOBAL_ACTIVE_MATCHES = 12;
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 dias
 const QUEUE_STALE_MS = 35_000;
+const WAITING_ROOM_TTL_MS = 1000 * 60 * 15; // 15 min sem iniciar
+const FINISHED_MATCH_TTL_MS = 120_000; // 2 min para visualizar resultado e replay pós-jogo
 
 // Chat aceita apenas caracteres alfanuméricos (incluindo acentos), espaços e emojis
 const CHAT_ALLOWED_REGEX = /^[\p{L}\p{N}\s\p{Extended_Pictographic}\uFE0F\u200D]+$/u;
@@ -92,7 +94,20 @@ async function generateUniqueRoomKey(env: Env): Promise<string | null> {
   return null;
 }
 
+async function cleanupStaleMatches(env: Env): Promise<void> {
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM matches WHERE status = 'waiting' AND updated_at < ?`
+    ).bind(now - WAITING_ROOM_TTL_MS),
+    env.DB.prepare(
+      `DELETE FROM matches WHERE status = 'finished' AND updated_at < ?`
+    ).bind(now - FINISHED_MATCH_TTL_MS),
+  ]);
+}
+
 async function getActiveMatchCount(env: Env): Promise<number> {
+  await cleanupStaleMatches(env);
   const row = await env.DB.prepare(
     `SELECT COUNT(*) AS cnt FROM matches WHERE status IN ('waiting', 'playing')`
   ).first<{ cnt: number }>();
@@ -104,6 +119,34 @@ async function finalizeMatchAndApplyElo(
   matchId: string,
   state: GameState
 ): Promise<void> {
+  const now = Date.now();
+  const winnerUserId =
+    state.winnerSeat !== null ? state.players[state.winnerSeat]?.userId ?? null : null;
+
+  // Transição atômica: garante que apenas UMA requisição concorrente aplique ELO/estatísticas
+  // Preserva initialBoard e history nos 2 minutos finais para permitir replay pós-jogo
+  const lock = await env.DB.prepare(
+    `UPDATE matches
+     SET status = 'finished',
+         state_json = ?,
+         winner_user_id = ?,
+         result_summary = ?,
+         updated_at = ?
+     WHERE id = ? AND status = 'playing'`
+  )
+    .bind(
+      JSON.stringify(state),
+      winnerUserId,
+      state.endReason ?? 'Partida encerrada',
+      now,
+      matchId
+    )
+    .run();
+
+  if (!lock.meta.changes) {
+    return;
+  }
+
   const outcomes = calculateEloOutcomes(
     state.players,
     state.isDraw,
@@ -111,39 +154,14 @@ async function finalizeMatchAndApplyElo(
     state.teamMode,
     state.winnerTeam
   );
-  const now = Date.now();
-  const winnerUserId =
-    state.winnerSeat !== null ? state.players[state.winnerSeat]?.userId ?? null : null;
-
-  // Exclui imediatamente histórico de jogadas e snapshot inicial (mantendo apenas o resumo final momentâneo)
-  const strippedState: GameState = {
-    ...state,
-    initialBoard: {},
-    history: [],
-  };
 
   const statements: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `UPDATE matches
-       SET status = 'finished',
-           state_json = ?,
-           winner_user_id = ?,
-           result_summary = ?,
-           updated_at = ?
-       WHERE id = ?`
-    ).bind(
-      JSON.stringify(strippedState),
-      winnerUserId,
-      state.endReason ?? 'Partida encerrada',
-      now,
-      matchId
-    ),
     // Chat temporário: deletado automaticamente ao encerrar a partida!
     env.DB.prepare(`DELETE FROM match_chat WHERE match_id = ?`).bind(matchId),
     // Limpa partidas antigas já encerradas (> 2 min) para manter no banco apenas os dados do ranking
     env.DB.prepare(
       `DELETE FROM matches WHERE status = 'finished' AND updated_at < ?`
-    ).bind(now - 120_000),
+    ).bind(now - FINISHED_MATCH_TTL_MS),
   ];
 
   for (const o of outcomes) {
@@ -320,6 +338,32 @@ async function tryFormMatchFromQueue(
   if (!roomKey) return null;
 
   const matchId = crypto.randomUUID();
+
+  // Reserva atomicamente os candidatos na fila para evitar partidas duplicadas em concorrência
+  const claimResults = await env.DB.batch(
+    candidates.map((c) =>
+      env.DB.prepare(
+        `UPDATE matchmaking_queue
+         SET matched_match_id = ?
+         WHERE user_id = ? AND matched_match_id IS NULL`
+      ).bind(matchId, c.user_id)
+    )
+  );
+  const claimedCount = claimResults.reduce((acc, r) => acc + (r.meta.changes ?? 0), 0);
+  if (claimedCount < maxPlayers) {
+    await env.DB.prepare(
+      `UPDATE matchmaking_queue SET matched_match_id = NULL WHERE matched_match_id = ?`
+    )
+      .bind(matchId)
+      .run();
+    const recheck = await env.DB.prepare(
+      `SELECT matched_match_id FROM matchmaking_queue WHERE user_id = ?`
+    )
+      .bind(user.id)
+      .first<{ matched_match_id: string | null }>();
+    return recheck?.matched_match_id ?? null;
+  }
+
   const faces = getTeamFaces(maxPlayers, teamMode);
 
   const playerInits = candidates.map((c, idx) => ({
@@ -363,11 +407,6 @@ async function tryFormMatchFromQueue(
         `INSERT INTO match_players (match_id, user_id, seat_index, face_index, player_status, elo_before, elo_delta, joined_at)
          VALUES (?, ?, ?, ?, 'active', ?, 0, ?)`
       ).bind(matchId, c.user_id, i, faces[i], c.elo, now)
-    );
-    stmts.push(
-      env.DB.prepare(
-        `UPDATE matchmaking_queue SET matched_match_id = ? WHERE user_id = ?`
-      ).bind(matchId, c.user_id)
     );
   }
 
@@ -1142,15 +1181,20 @@ async function joinMatch(
   const faces = getTeamFaces(details.maxPlayers, details.teamMode);
   const now = Date.now();
 
-  await env.DB.prepare(
-    `INSERT INTO match_players (match_id, user_id, seat_index, face_index, player_status, elo_before, elo_delta, joined_at)
-     VALUES (?, ?, ?, ?, 'active', ?, 0, ?)`
-  )
-    .bind(matchId, user.id, nextSeat, faces[nextSeat], user.elo, now)
-    .run();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO match_players (match_id, user_id, seat_index, face_index, player_status, elo_before, elo_delta, joined_at)
+         VALUES (?, ?, ?, ?, 'active', ?, 0, ?)`
+      ).bind(matchId, user.id, nextSeat, faces[nextSeat], user.elo, now),
+      env.DB.prepare(`UPDATE matches SET updated_at = ? WHERE id = ?`).bind(now, matchId),
+    ]);
+  } catch {
+    return errorJson('Esta vaga acabou de ser preenchida. Tente novamente.', 409);
+  }
 
   const updated = await getMatchDetails(env, matchId, false);
-  if (updated && updated.players.length >= updated.maxPlayers) {
+  if (updated && updated.status === 'waiting' && updated.players.length >= updated.maxPlayers) {
     const initialState = createInitialGameState(
       updated.maxPlayers,
       updated.players.map((p) => ({
@@ -1166,7 +1210,7 @@ async function joinMatch(
     );
 
     await env.DB.prepare(
-      `UPDATE matches SET status = 'playing', state_json = ?, updated_at = ? WHERE id = ?`
+      `UPDATE matches SET status = 'playing', state_json = ?, updated_at = ? WHERE id = ? AND status = 'waiting'`
     )
       .bind(JSON.stringify(initialState), now, matchId)
       .run();

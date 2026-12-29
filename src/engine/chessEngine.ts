@@ -495,6 +495,88 @@ export function getLegalMovesForSquare(state: GameState, from: Coord): LegalMove
   });
 }
 
+export interface AttackedSquare {
+  coord: Coord;
+  threatensEnemy: boolean;
+}
+
+/**
+ * Retorna todas as casas que a peça em `from` está atacando/ameaçando no tabuleiro fornecido.
+ * Usado para pré-visualização antes de confirmar a jogada:
+ * - Peão: as 4 diagonais à frente (onde ele captura/ameaça), mesmo se vazias.
+ * - Demais peças (T, B, D, C, R): todas as casas alcançáveis até o primeiro bloqueio (incluindo inimigos, excluindo aliados).
+ */
+export function getAttackedSquaresForPiece(
+  state: GameState,
+  from: Coord,
+  customBoard?: Record<string, Piece>
+): AttackedSquare[] {
+  const board = customBoard ?? state.board;
+  const piece = board[coordKey(from)];
+  if (!piece) return [];
+
+  const attacked: AttackedSquare[] = [];
+
+  if (piece.type === 'P') {
+    const fwd = piece.pawnForward ?? FACES[state.players[piece.owner].face].inward;
+    for (const cd of getPawnCaptureDirs(fwd)) {
+      const dest: Coord = { x: from.x + cd.x, y: from.y + cd.y, z: from.z + cd.z };
+      if (!inBounds(dest)) continue;
+      const target = board[coordKey(dest)];
+      if (target && areAllies(state.players, target.owner, piece.owner)) continue;
+      attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
+    }
+    return attacked;
+  }
+
+  if (piece.type === 'N') {
+    for (const d of KNIGHT_3D) {
+      const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
+      if (!inBounds(dest)) continue;
+      const target = board[coordKey(dest)];
+      if (target && areAllies(state.players, target.owner, piece.owner)) continue;
+      attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
+    }
+    return attacked;
+  }
+
+  if (piece.type === 'K') {
+    for (const d of ALL_26_DIRS) {
+      const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
+      if (!inBounds(dest)) continue;
+      const target = board[coordKey(dest)];
+      if (target && areAllies(state.players, target.owner, piece.owner)) continue;
+      attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
+    }
+    return attacked;
+  }
+
+  const slideDirs =
+    piece.type === 'R' ? ORTHO_3D : piece.type === 'B' ? DIAG_3D : ALL_26_DIRS;
+
+  for (const d of slideDirs) {
+    for (let step = 1; step < GRID_SIZE; step++) {
+      const dest: Coord = {
+        x: from.x + d.x * step,
+        y: from.y + d.y * step,
+        z: from.z + d.z * step,
+      };
+      if (!inBounds(dest)) break;
+      const target = board[coordKey(dest)];
+      if (!target) {
+        attacked.push({ coord: dest, threatensEnemy: false });
+      } else {
+        if (!areAllies(state.players, target.owner, piece.owner)) {
+          attacked.push({ coord: dest, threatensEnemy: true });
+        }
+        break;
+      }
+    }
+  }
+
+  return attacked;
+}
+
 /**
  * Inspeção de alcance (Range) de QUALQUER peça no tabuleiro (aliada ou inimiga),
  * mesmo fora do turno dela ou por espectadores!
@@ -756,7 +838,13 @@ export function applyMove(
   while (safetyCounter < nextPlayers.length) {
     safetyCounter++;
     const winNow = checkWinnerState(nextPlayers, state.teamMode);
-    if (winNow.finished) break;
+    if (winNow.finished) {
+      nextState.status = 'finished';
+      nextState.winnerSeat = winNow.winnerSeat;
+      nextState.winnerTeam = winNow.winnerTeam;
+      nextState.endReason = winNow.reason;
+      break;
+    }
 
     const candidate = nextPlayers[nextTurn];
     if (candidate.status !== 'active') {
@@ -805,7 +893,7 @@ export function applyMove(
     nextState.winnerSeat = winFinal.winnerSeat;
     nextState.winnerTeam = winFinal.winnerTeam;
     nextState.endReason = winFinal.reason;
-  } else if (nextState.status !== 'finished' && halfMoveClock >= 100 * state.maxPlayers) {
+  } else if (nextState.status !== 'finished' && halfMoveClock >= 50 * state.maxPlayers) {
     nextState.status = 'finished';
     nextState.isDraw = true;
     nextState.endReason = 'Empate pela regra dos 50 lances sem captura ou movimento de peão.';

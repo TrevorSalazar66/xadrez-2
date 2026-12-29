@@ -80,8 +80,18 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
 
   useEffect(() => {
     loadMatches();
-    const timer = setInterval(loadMatches, 4000);
-    return () => clearInterval(timer);
+    const poll = () => {
+      if (!document.hidden) loadMatches();
+    };
+    const timer = setInterval(poll, 4000);
+    const onVisibility = () => {
+      if (!document.hidden) loadMatches();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadMatches]);
 
   // Polling enquanto estiver na fila de matchmaking
@@ -198,8 +208,13 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
                 {mmStatus.config?.maxPlayers ?? mmPlayers} na fila)
               </div>
               <div className="text-xs text-indigo-200">
-                Configuração: {mmStatus.config?.maxPlayers ?? mmPlayers} jogadores •{' '}
-                {Math.round((mmStatus.config?.timeLimitSeconds ?? mmTime) / 60)} min •
+                Configuração:{' '}
+                {(mmStatus.config?.teamMode ?? mmTeamMode) === 'teams'
+                  ? `Grupo ${(mmStatus.config?.maxPlayers ?? mmPlayers) / 2}×${
+                      (mmStatus.config?.maxPlayers ?? mmPlayers) / 2
+                    }`
+                  : `Individual (${mmStatus.config?.maxPlayers ?? mmPlayers} jogadores)`}{' '}
+                • {Math.round((mmStatus.config?.timeLimitSeconds ?? mmTime) / 60)} min •
                 abandono {mmStatus.config?.inactivityPercent ?? mmInactivity}%
               </div>
             </div>
@@ -223,9 +238,9 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
               <Layers className="w-3.5 h-3.5" />
               Partidas simultâneas no servidor: {activeCount} / {maxGlobal}
             </div>
-            <h2 className="text-2xl font-bold text-white">Cubo Espacial 8×8×8</h2>
+            <h2 className="text-2xl font-bold text-white">Cubo Espacial 3D (14×14×14)</h2>
             <p className="text-sm text-slate-400 mt-1">
-              As peças navegam no interior 3D do cubo (2 a 6 jogadores) com cronômetro, exclusão por abandono e pareamento por ELO.
+              Cubo completo 14×14×14 para 2 a 6 jogadores (Individual ou Equipes 2×2 e 3×3), com cronômetro, anti-abandono e pareamento por ELO.
             </p>
           </div>
           <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 sm:gap-3">
@@ -534,7 +549,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
 
             <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3">
               <div className="text-[11px] font-semibold text-slate-400 mb-1.5">
-                Zonas iniciais no cubo 8×8×8:
+                Zonas iniciais no cubo 3D:
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {previewFaces.map((faceIdx, i) => {

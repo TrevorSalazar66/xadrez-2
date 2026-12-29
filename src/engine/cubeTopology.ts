@@ -143,26 +143,19 @@ export function getFacesForPlayerCount(count: number): FaceIndex[] {
 }
 
 /**
- * Tabuleiro em Cruz 3D (14x14x14 sem os cantos 3x3):
- * - Todas as coordenadas em [0..13]
- * - Pelo menos 2 coordenadas dentro do miolo central [3..10]
- *   (gera o cubo central 8x8x8 + 6 braços de 8x8x3 saindo de cada face!)
+ * Tabuleiro Cubo Espacial Completo 3D (14x14x14):
+ * - Todas as coordenadas em [0..13] em X, Y e Z (cantos expandidos formando um cubo completo).
+ * - A posição inicial das peças continua centralizada em [3..10] nas 6 paredes externas.
  */
 export function inBounds(c: Coord): boolean {
-  if (
-    c.x < 0 ||
-    c.x >= GRID_SIZE ||
-    c.y < 0 ||
-    c.y >= GRID_SIZE ||
-    c.z < 0 ||
-    c.z >= GRID_SIZE
-  ) {
-    return false;
-  }
-  const inCoreX = c.x >= CORE_MIN && c.x <= CORE_MAX ? 1 : 0;
-  const inCoreY = c.y >= CORE_MIN && c.y <= CORE_MAX ? 1 : 0;
-  const inCoreZ = c.z >= CORE_MIN && c.z <= CORE_MAX ? 1 : 0;
-  return inCoreX + inCoreY + inCoreZ >= 2;
+  return (
+    c.x >= 0 &&
+    c.x < GRID_SIZE &&
+    c.y >= 0 &&
+    c.y < GRID_SIZE &&
+    c.z >= 0 &&
+    c.z < GRID_SIZE
+  );
 }
 
 export function coordKey(c: Coord): string {

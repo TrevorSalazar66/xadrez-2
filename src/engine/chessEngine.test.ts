@@ -4,6 +4,7 @@ import {
   applyMove,
   createInitialGameState,
   evaluateTimeout,
+  getAttackedSquaresForPiece,
   getBoardAtPly,
   getInspectionMovesForSquare,
   getLegalMovesForSquare,
@@ -12,13 +13,13 @@ import {
 } from './chessEngine';
 import { calculateEloOutcomes } from './elo';
 
-// 0. Testar geometria do Cubo em Cruz 3D (14x14x14 sem os cantos 3x3)
-assert.equal(inBounds({ x: 0, y: 0, z: 0 }), false, 'Canto (0,0,0) deve estar fora');
-assert.equal(inBounds({ x: 1, y: 6, z: 1 }), false, 'Canto lateral (1,6,1) deve estar fora');
-assert.equal(inBounds({ x: 6, y: 6, z: 6 }), true, 'Miolo central deve estar dentro');
-assert.equal(inBounds({ x: 6, y: 6, z: 13 }), true, 'Braço Frente (z=13) deve estar dentro');
-assert.equal(inBounds({ x: 13, y: 6, z: 6 }), true, 'Braço Direita (x=13) deve estar dentro');
-assert.equal(inBounds({ x: 6, y: 13, z: 6 }), true, 'Braço Topo (y=13) deve estar dentro');
+// 0. Testar geometria do Cubo Espacial Completo 3D (14x14x14 com cantos expandidos)
+assert.equal(inBounds({ x: -1, y: 0, z: 0 }), false, 'Fora do limite negativo');
+assert.equal(inBounds({ x: 14, y: 6, z: 6 }), false, 'Fora do limite superior');
+assert.equal(inBounds({ x: 0, y: 0, z: 0 }), true, 'Canto (0,0,0) expandido deve estar dentro');
+assert.equal(inBounds({ x: 1, y: 6, z: 1 }), true, 'Canto lateral (1,6,1) expandido deve estar dentro');
+assert.equal(inBounds({ x: 13, y: 13, z: 13 }), true, 'Canto oposto (13,13,13) deve estar dentro');
+assert.equal(inBounds({ x: 6, y: 6, z: 6 }), true, 'Centro deve estar dentro');
 
 // 1. Testar estado inicial em Cruz 3D para 2..6 FFA e 2x2 / 3x3 equipes
 for (let n = 2; n <= 6; n++) {
@@ -132,4 +133,139 @@ const eloWin = calculateEloOutcomes(timedOutState.players, false);
 assert.equal(eloWin[0].eloDelta, -16);
 assert.equal(eloWin[1].eloDelta, 16);
 
-console.log('✓ Todos os testes do Cubo em Cruz 3D (14x14x14) passaram com sucesso!');
+// 5. Testar promoção de peão na parede oposta (Seat 0 promove em z=0)
+const promoState = {
+  ...st2,
+  board: {
+    [coordKey({ x: 6, y: 6, z: 13 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: false },
+    [coordKey({ x: 10, y: 6, z: 0 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: false },
+    [coordKey({ x: 5, y: 6, z: 1 })]: {
+      id: 'p0',
+      type: 'P' as const,
+      owner: 0,
+      hasMoved: true,
+      pawnForward: { x: 0, y: 0, z: -1 },
+    },
+  },
+};
+const { state: afterPromo } = applyMove(
+  promoState,
+  { x: 5, y: 6, z: 1 },
+  { x: 5, y: 6, z: 0 },
+  'Q',
+  25_000
+);
+assert.equal(afterPromo.board[coordKey({ x: 5, y: 6, z: 0 })]?.type, 'Q', 'Peão deve promover para Rainha');
+assert.equal(afterPromo.board[coordKey({ x: 5, y: 6, z: 0 })]?.pawnForward, undefined);
+
+// 6. Testar xeque-mate real (2 jogadores) no canto expandido (0,0,0)
+const mateSetup = {
+  ...st2,
+  board: {
+    [coordKey({ x: 10, y: 10, z: 13 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 0, y: 0, z: 0 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 1, y: 1, z: 2 })]: { id: 'q0', type: 'Q' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 1, y: 1, z: 5 })]: { id: 'r0', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+const { state: afterMate, move: mateMove } = applyMove(
+  mateSetup,
+  { x: 1, y: 1, z: 2 },
+  { x: 1, y: 1, z: 1 },
+  undefined,
+  30_000
+);
+assert.equal(afterMate.status, 'finished', 'Xeque-mate deve encerrar a partida 1v1');
+assert.equal(afterMate.winnerSeat, 0);
+assert.equal(mateMove.isCheckmate, true);
+
+// 7. Testar afogamento (stalemate) em 2 jogadores no canto expandido (0,0,0)
+const staleSetup = {
+  ...st2,
+  board: {
+    [coordKey({ x: 10, y: 10, z: 13 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 0, y: 0, z: 0 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 1, y: 2, z: 0 })]: { id: 'ra', type: 'R' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 2, y: 1, z: 0 })]: { id: 'rb', type: 'R' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 0, y: 2, z: 1 })]: { id: 'rc', type: 'R' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 1, y: 3, z: 1 })]: { id: 'rd', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+const { state: afterStale } = applyMove(
+  staleSetup,
+  { x: 1, y: 3, z: 1 },
+  { x: 1, y: 2, z: 1 },
+  undefined,
+  35_000
+);
+assert.equal(afterStale.status, 'finished');
+assert.equal(afterStale.isDraw, true, 'Afogamento em 1v1 deve resultar em empate');
+
+// 8. Testar eliminação em partida de 3 jogadores (remove peças do eliminado e continua)
+const st3 = createInitialGameState(
+  3,
+  [
+    { seat: 0, userId: 'u0', username: 'A', elo: 1200 },
+    { seat: 1, userId: 'u1', username: 'B', elo: 1200 },
+    { seat: 2, userId: 'u2', username: 'C', elo: 1200 },
+  ],
+  600,
+  25,
+  10_000
+);
+const elimSetup = {
+  ...st3,
+  board: {
+    [coordKey({ x: 10, y: 10, z: 13 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 0, y: 0, z: 0 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 13, y: 6, z: 6 })]: { id: 'k2', type: 'K' as const, owner: 2, hasMoved: true },
+    [coordKey({ x: 1, y: 1, z: 2 })]: { id: 'q0', type: 'Q' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 1, y: 1, z: 5 })]: { id: 'r0', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+const { state: afterElim } = applyMove(
+  elimSetup,
+  { x: 1, y: 1, z: 2 },
+  { x: 1, y: 1, z: 1 },
+  undefined,
+  40_000
+);
+assert.equal(afterElim.status, 'playing', 'Partida de 3 jogadores continua após 1 eliminação');
+assert.equal(afterElim.players[1].status, 'eliminated');
+assert.equal(afterElim.turnSeat, 2, 'Turno deve passar para o jogador 2');
+assert.equal(afterElim.board[coordKey({ x: 0, y: 0, z: 0 })], undefined, 'Peças do eliminado devem ser removidas');
+
+// 9. Testar preview de casas atacadas na nova posição (peão e rainha)
+const pawnAttacks = getAttackedSquaresForPiece(customTest, { x: 5, y: 6, z: 10 });
+assert.equal(pawnAttacks.length, 4, 'Peão deve mostrar as 4 diagonais à frente que ataca');
+assert.ok(
+  pawnAttacks.some((a) => sameCoord(a.coord, { x: 6, y: 6, z: 9 }) && a.threatensEnemy),
+  'Preview de ataque do peão deve destacar inimigo ameaçado na diagonal à frente'
+);
+const queenAttacks = getAttackedSquaresForPiece(afterMate, { x: 1, y: 1, z: 1 });
+assert.ok(
+  queenAttacks.some((a) => sameCoord(a.coord, { x: 0, y: 0, z: 0 }) && a.threatensEnemy),
+  'Preview de ataque da rainha deve destacar rei inimigo no canto expandido'
+);
+
+// 10. Testar ELO em modo equipes 2x2
+const stTeams = createInitialGameState(
+  4,
+  [
+    { seat: 0, userId: 't0', username: 'A1', elo: 1200 },
+    { seat: 1, userId: 't1', username: 'B1', elo: 1200 },
+    { seat: 2, userId: 't2', username: 'A2', elo: 1200 },
+    { seat: 3, userId: 't3', username: 'B2', elo: 1200 },
+  ],
+  600,
+  25,
+  10_000,
+  'teams'
+);
+const teamElo = calculateEloOutcomes(stTeams.players, false, 32, 'teams', 0);
+assert.equal(teamElo[0].eloDelta, 16);
+assert.equal(teamElo[2].eloDelta, 16);
+assert.equal(teamElo[1].eloDelta, -16);
+assert.equal(teamElo[3].eloDelta, -16);
+
+console.log('✓ Todos os testes do Cubo Espacial 3D completo (14x14x14) passaram com sucesso!');

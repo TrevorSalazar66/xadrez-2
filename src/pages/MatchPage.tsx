@@ -110,20 +110,36 @@ export const MatchPage: React.FC<MatchPageProps> = ({
     }
   }, [matchId]);
 
+  const isFinished = match?.status === 'finished';
+
   useEffect(() => {
     loadMatch();
     loadChat();
-    const timer = setInterval(() => {
-      loadMatch();
-      loadChat();
-    }, 2000);
-    return () => clearInterval(timer);
   }, [loadMatch, loadChat]);
 
   useEffect(() => {
+    if (isFinished) return;
+    const poll = () => {
+      if (document.hidden) return;
+      loadMatch();
+      loadChat();
+    };
+    const timer = setInterval(poll, 2000);
+    const onVisibility = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isFinished, loadMatch, loadChat]);
+
+  useEffect(() => {
+    if (isFinished) return;
     const tick = setInterval(() => setNowMs(Date.now()), 250);
     return () => clearInterval(tick);
-  }, []);
+  }, [isFinished]);
 
   useEffect(() => {
     if (sideTab === 'chat') {

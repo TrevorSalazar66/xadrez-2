@@ -8,11 +8,44 @@ import { MatchPage } from './pages/MatchPage';
 
 type View = 'lobby' | 'ranking' | 'match';
 
+function parseRouteFromUrl(): { view: View; matchId: string | null } {
+  const params = new URLSearchParams(window.location.search);
+  const matchId = params.get('match');
+  if (matchId) return { view: 'match', matchId };
+  if (params.get('view') === 'ranking') return { view: 'ranking', matchId: null };
+  return { view: 'lobby', matchId: null };
+}
+
 export default function App() {
+  const initialRoute = parseRouteFromUrl();
   const [user, setUser] = useState<UserProfile | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [view, setView] = useState<View>('lobby');
-  const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
+  const [view, setView] = useState<View>(initialRoute.view);
+  const [activeMatchId, setActiveMatchId] = useState<string | null>(initialRoute.matchId);
+
+  const navigate = useCallback((nextView: View, matchId: string | null = null) => {
+    setView(nextView);
+    setActiveMatchId(matchId);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('match');
+    url.searchParams.delete('view');
+    if (nextView === 'match' && matchId) {
+      url.searchParams.set('match', matchId);
+    } else if (nextView === 'ranking') {
+      url.searchParams.set('view', 'ranking');
+    }
+    window.history.pushState(null, '', url.toString());
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const route = parseRouteFromUrl();
+      setView(route.view);
+      setActiveMatchId(route.matchId);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const refreshMe = useCallback(async () => {
     const token = getToken();
@@ -44,8 +77,7 @@ export default function App() {
     }
     setToken(null);
     setUser(null);
-    setActiveMatchId(null);
-    setView('lobby');
+    navigate('lobby', null);
   };
 
   if (checkingAuth) {
@@ -67,10 +99,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto h-full px-3 sm:px-4 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-6 min-w-0">
             <button
-              onClick={() => {
-                setView('lobby');
-                setActiveMatchId(null);
-              }}
+              onClick={() => navigate('lobby')}
               className="flex items-center gap-2 text-white font-extrabold tracking-tight shrink-0"
             >
               <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center">
@@ -81,10 +110,7 @@ export default function App() {
 
             <nav className="flex items-center gap-1">
               <button
-                onClick={() => {
-                  setView('lobby');
-                  setActiveMatchId(null);
-                }}
+                onClick={() => navigate('lobby')}
                 className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
                   view === 'lobby'
                     ? 'bg-indigo-600 text-white'
@@ -95,10 +121,7 @@ export default function App() {
                 <span>Partidas</span>
               </button>
               <button
-                onClick={() => {
-                  setView('ranking');
-                  setActiveMatchId(null);
-                }}
+                onClick={() => navigate('ranking')}
                 className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
                   view === 'ranking'
                     ? 'bg-indigo-600 text-white'
@@ -141,8 +164,7 @@ export default function App() {
             matchId={activeMatchId}
             currentUserId={user.id}
             onBack={() => {
-              setView('lobby');
-              setActiveMatchId(null);
+              navigate('lobby');
               refreshMe();
             }}
             onUserStatsChanged={refreshMe}
@@ -151,10 +173,7 @@ export default function App() {
           <RankingPage currentUserId={user.id} />
         ) : (
           <LobbyPage
-            onOpenMatch={(id) => {
-              setActiveMatchId(id);
-              setView('match');
-            }}
+            onOpenMatch={(id) => navigate('match', id)}
           />
         )}
       </main>

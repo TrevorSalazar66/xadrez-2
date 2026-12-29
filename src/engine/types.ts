@@ -5,13 +5,12 @@ export type PieceType = 'K' | 'Q' | 'R' | 'B' | 'N' | 'P';
 export type TeamMode = 'ffa' | 'teams';
 
 /**
- * Coordenada volumétrica dentro do cubo espacial 8x8x8 (0..7 em cada eixo).
- * As 6 faces externas do cubo (0 e 7 em cada eixo) são os limites do tabuleiro.
+ * Coordenada volumétrica dentro do Cubo Espacial 3D completo 14x14x14 (0..13 em cada eixo).
  */
 export interface Coord {
-  x: number; // 0..7
-  y: number; // 0..7
-  z: number; // 0..7
+  x: number; // 0..13
+  y: number; // 0..13
+  z: number; // 0..13
 }
 
 export interface Vec3 {

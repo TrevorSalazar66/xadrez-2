@@ -1,9 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
-  CORE_MAX,
-  CORE_MIN,
   FACES,
   GRID_SIZE,
   coordKey,
@@ -14,6 +12,7 @@ import {
   sameCoord,
 } from '../engine/cubeTopology';
 import {
+  getAttackedSquaresForPiece,
   getInspectionMovesForSquare,
   getLegalMovesForSquare,
 } from '../engine/chessEngine';
@@ -43,8 +42,7 @@ interface CubeChess3DProps {
 }
 
 const CELL_SPACING = 1.15;
-const CORE_SPAN = 8 * CELL_SPACING; // Miolo central 8x8x8
-const ARM_DEPTH = 3 * CELL_SPACING; // Braços de profundidade 3 (como na imagem 14x14 sem cantos!)
+const FULL_SPAN = GRID_SIZE * CELL_SPACING; // Cubo completo 14x14x14 (cantos expandidos)
 
 const PIECE_SYMBOLS: Record<PieceType, string> = {
   K: '♔',
@@ -257,84 +255,67 @@ function buildSpatialPieceMesh(
 }
 
 /**
- * Constrói a estrutura visual do Cubo em Cruz 3D (14x14x14 sem os cantos 3x3):
- * - Miolo central 8x8x8
- * - 6 braços/câmaras 8x8x3 saindo de cada face na cor da zona correspondente
- * - Pontos sutis marcando apenas as células válidas (inBounds)
+ * Constrói a estrutura visual do Cubo Espacial Completo 3D (14x14x14):
+ * - Caixa externa completa 14x14x14 (sem dobras de cruz)
+ * - 6 paredes sutis coloridas identificando a zona de cada jogador
+ * - Pontos sutis marcando todas as células do cubo
  */
 function buildInternalSpatialGrid(): THREE.Group {
   const gridGroup = new THREE.Group();
-  const coreHalf = CORE_SPAN / 2;
+  const halfSpan = FULL_SPAN / 2;
 
-  // 1. Miolo central 8x8x8
-  const coreEdges = new THREE.EdgesGeometry(
-    new THREE.BoxGeometry(CORE_SPAN, CORE_SPAN, CORE_SPAN)
+  // 1. Arestas externas do cubo completo 14x14x14
+  const outerEdges = new THREE.EdgesGeometry(
+    new THREE.BoxGeometry(FULL_SPAN, FULL_SPAN, FULL_SPAN)
   );
   gridGroup.add(
     new THREE.LineSegments(
-      coreEdges,
-      new THREE.LineBasicMaterial({ color: 0x818cf8, transparent: true, opacity: 0.75 })
+      outerEdges,
+      new THREE.LineBasicMaterial({ color: 0x818cf8, transparent: true, opacity: 0.78 })
     )
   );
 
-  // 2. Os 6 braços 8x8x3 (1 em cada face do miolo central, replicando a cruz da imagem em 3D!)
-  const armOffset = coreHalf + ARM_DEPTH / 2;
+  // 2. Paredes externas translúcidas sutis com a cor de cada zona
   for (const face of FACES) {
-    let sx = CORE_SPAN;
-    let sy = CORE_SPAN;
-    let sz = CORE_SPAN;
-    let px = 0;
-    let py = 0;
-    let pz = 0;
-
-    if (face.wallAxis === 'z') {
-      sz = ARM_DEPTH;
-      pz = face.wallCoord === 13 ? armOffset : -armOffset;
-    } else if (face.wallAxis === 'x') {
-      sx = ARM_DEPTH;
-      px = face.wallCoord === 13 ? armOffset : -armOffset;
-    } else {
-      sy = ARM_DEPTH;
-      py = face.wallCoord === 13 ? armOffset : -armOffset;
-    }
-
-    const armBox = new THREE.BoxGeometry(sx, sy, sz);
-    const armEdges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(armBox),
-      new THREE.LineBasicMaterial({
-        color: new THREE.Color(face.colorHex),
-        transparent: true,
-        opacity: 0.6,
-      })
-    );
-    armEdges.position.set(px, py, pz);
-    gridGroup.add(armEdges);
-
-    // Preenchimento translúcido bem sutil na parede de fundo do braço
+    const facePlaneGeo = new THREE.PlaneGeometry(FULL_SPAN, FULL_SPAN);
     const backPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(CORE_SPAN, CORE_SPAN),
+      facePlaneGeo,
       new THREE.MeshBasicMaterial({
         color: new THREE.Color(face.colorHex),
         transparent: true,
-        opacity: 0.06,
+        opacity: 0.045,
         side: THREE.DoubleSide,
         depthWrite: false,
       })
     );
-    const wallDist = coreHalf + ARM_DEPTH;
+    const faceBorder = new THREE.LineSegments(
+      new THREE.EdgesGeometry(facePlaneGeo),
+      new THREE.LineBasicMaterial({
+        color: new THREE.Color(face.colorHex),
+        transparent: true,
+        opacity: 0.45,
+      })
+    );
+
+    const sign = face.wallCoord === 13 ? 1 : -1;
     if (face.wallAxis === 'z') {
-      backPlane.position.z = face.wallCoord === 13 ? wallDist : -wallDist;
+      backPlane.position.z = sign * halfSpan;
+      faceBorder.position.z = sign * halfSpan;
     } else if (face.wallAxis === 'x') {
-      backPlane.position.x = face.wallCoord === 13 ? wallDist : -wallDist;
+      backPlane.position.x = sign * halfSpan;
       backPlane.rotation.y = Math.PI / 2;
+      faceBorder.position.x = sign * halfSpan;
+      faceBorder.rotation.y = Math.PI / 2;
     } else {
-      backPlane.position.y = face.wallCoord === 13 ? wallDist : -wallDist;
+      backPlane.position.y = sign * halfSpan;
       backPlane.rotation.x = Math.PI / 2;
+      faceBorder.position.y = sign * halfSpan;
+      faceBorder.rotation.x = Math.PI / 2;
     }
-    gridGroup.add(backPlane);
+    gridGroup.add(backPlane, faceBorder);
   }
 
-  // 3. Nós/pontos sutis no centro de todas as células válidas do Cubo em Cruz 3D
+  // 3. Nós/pontos sutis no centro de todas as células do cubo 14x14x14
   const nodePositions: number[] = [];
   for (let x = 0; x < GRID_SIZE; x++) {
     for (let y = 0; y < GRID_SIZE; y++) {
@@ -352,9 +333,9 @@ function buildInternalSpatialGrid(): THREE.Group {
       nodesGeo,
       new THREE.PointsMaterial({
         color: 0x94a3b8,
-        size: 0.08,
+        size: 0.075,
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.28,
       })
     )
   );
@@ -363,36 +344,28 @@ function buildInternalSpatialGrid(): THREE.Group {
 }
 
 /**
- * Constrói o tabuleiro xadrez translúcido para a camada Y atual:
- * - Nas camadas centrais (Y ∈ 3..10): formato de CRUZ 14x14 sem os cantos 3x3 (idêntico à imagem!)
- * - Nas camadas dos braços Topo/Base (Y < 3 ou Y > 10): quadrado 8x8 central.
+ * Constrói o tabuleiro xadrez translúcido completo 14x14 para a camada Y atual.
  */
-function buildCheckerLayerMesh(yLayer: number): THREE.Group {
+function buildCheckerLayerMesh(): THREE.Group {
   const group = new THREE.Group();
   const tileGeo = new THREE.PlaneGeometry(CELL_SPACING * 0.96, CELL_SPACING * 0.96);
   const lightMat = new THREE.MeshBasicMaterial({
     color: 0xcbd5e1,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.2,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
   const darkMat = new THREE.MeshBasicMaterial({
     color: 0x1e293b,
     transparent: true,
-    opacity: 0.32,
+    opacity: 0.3,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
 
-  const isCoreY = yLayer >= CORE_MIN && yLayer <= CORE_MAX;
   for (let x = 0; x < GRID_SIZE; x++) {
     for (let z = 0; z < GRID_SIZE; z++) {
-      const inCoreX = x >= CORE_MIN && x <= CORE_MAX;
-      const inCoreZ = z >= CORE_MIN && z <= CORE_MAX;
-      const valid = isCoreY ? inCoreX || inCoreZ : inCoreX && inCoreZ;
-      if (!valid) continue;
-
       const tile = new THREE.Mesh(tileGeo, (x + z) % 2 === 0 ? darkMat : lightMat);
       tile.rotation.x = -Math.PI / 2;
       tile.position.set((x - 6.5) * CELL_SPACING, 0, (z - 6.5) * CELL_SPACING);
@@ -400,6 +373,33 @@ function buildCheckerLayerMesh(yLayer: number): THREE.Group {
     }
   }
   return group;
+}
+
+function disposeGroupChildren(group: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+
+  while (group.children.length > 0) {
+    const child = group.children[0];
+    group.remove(child);
+    child.traverse((obj) => {
+      const meshLike = obj as THREE.Mesh | THREE.LineSegments | THREE.Points | THREE.Sprite;
+      if ('geometry' in meshLike && meshLike.geometry) {
+        geometries.add(meshLike.geometry);
+      }
+      if ('material' in meshLike && meshLike.material) {
+        const mats = Array.isArray(meshLike.material)
+          ? meshLike.material
+          : [meshLike.material];
+        for (const mat of mats) {
+          materials.add(mat);
+        }
+      }
+    });
+  }
+
+  for (const g of geometries) g.dispose();
+  for (const m of materials) m.dispose();
 }
 
 export const CubeChess3D: React.FC<CubeChess3DProps> = ({
@@ -448,6 +448,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     targetsGroup: THREE.Group;
     highlightsGroup: THREE.Group;
     checkerLayer: THREE.Group;
+    lastCheckerY: number;
     targetCamPos: THREE.Vector3 | null;
   } | null>(null);
 
@@ -459,10 +460,16 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     setPendingPromo(null);
   }, [state.turnNumber, state.turnSeat, state.status, isReplayMode, pendingMove]);
 
+  // Casas atacadas pela peça na nova posição antes de confirmar a jogada
+  const pendingAttacks = useMemo(() => {
+    if (!pendingMove || isReplayMode) return [];
+    return getAttackedSquaresForPiece(state, pendingMove.to, displayBoard);
+  }, [pendingMove, isReplayMode, state, displayBoard]);
+
   useEffect(() => {
     if (!focusFaceTrigger || !sceneRefs.current) return;
     const face = FACES[focusFaceTrigger.face];
-    const dist = 25;
+    const dist = 28;
     sceneRefs.current.targetCamPos = new THREE.Vector3(
       face.camDir.x * dist,
       face.camDir.y * dist,
@@ -520,12 +527,12 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     dir2.position.set(-16, -14, -18);
     scene.add(dir2);
 
-    // Malha espacial do Cubo em Cruz 3D (14x14x14 sem cantos)
+    // Malha espacial do Cubo Completo 3D (14x14x14)
     scene.add(buildInternalSpatialGrid());
 
-    // Tabuleiro xadrez translúcido em cruz na camada central Y=6
+    // Tabuleiro xadrez translúcido 14x14 na camada central Y=6
     const checkerLayer = new THREE.Group();
-    checkerLayer.add(buildCheckerLayerMesh(6));
+    checkerLayer.add(buildCheckerLayerMesh());
     checkerLayer.position.y = (6 - 6.5) * CELL_SPACING - 0.48;
     scene.add(checkerLayer);
 
@@ -544,6 +551,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
       targetsGroup,
       highlightsGroup,
       checkerLayer,
+      lastCheckerY: 6,
       targetCamPos: null,
     };
 
@@ -682,6 +690,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      disposeGroupChildren(scene);
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -691,26 +700,29 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     };
   }, []);
 
-  // Posiciona e adapta o formato do tabuleiro xadrez translúcido na camada Y ativa (Cruz 14x14 no miolo, 8x8 nos braços Topo/Base)
+  // Posiciona o tabuleiro xadrez translúcido 14x14 na camada Y ativa (sem reconstruir geometria!)
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
-    const activeY = layerFilter !== null ? layerFilter : selected ? selected.y : 6;
-    while (refs.checkerLayer.children.length > 0) {
-      refs.checkerLayer.remove(refs.checkerLayer.children[0]);
-    }
-    refs.checkerLayer.add(buildCheckerLayerMesh(activeY));
+    const activeY =
+      layerFilter !== null
+        ? layerFilter
+        : pendingMove && !isReplayMode
+        ? pendingMove.to.y
+        : selected
+        ? selected.y
+        : 6;
+    if (refs.lastCheckerY === activeY) return;
+    refs.lastCheckerY = activeY;
     refs.checkerLayer.position.y = (activeY - 6.5) * CELL_SPACING - 0.48;
-  }, [layerFilter, selected]);
+  }, [layerFilter, selected, pendingMove, isReplayMode]);
 
   // Sincroniza peças 3D usando displayBoard (suporta replay e pré-visualização da jogada pendente!)
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
 
-    while (refs.piecesGroup.children.length > 0) {
-      refs.piecesGroup.remove(refs.piecesGroup.children[0]);
-    }
+    disposeGroupChildren(refs.piecesGroup);
 
     for (const [key, piece] of Object.entries(displayBoard)) {
       const coord = parseCoordKey(key);
@@ -731,12 +743,8 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     const refs = sceneRefs.current;
     if (!refs) return;
 
-    while (refs.targetsGroup.children.length > 0) {
-      refs.targetsGroup.remove(refs.targetsGroup.children[0]);
-    }
-    while (refs.highlightsGroup.children.length > 0) {
-      refs.highlightsGroup.remove(refs.highlightsGroup.children[0]);
-    }
+    disposeGroupChildren(refs.targetsGroup);
+    disposeGroupChildren(refs.highlightsGroup);
 
     const addVoxelWireframe = (coord: Coord, color: number, opacity = 0.7) => {
       const box = new THREE.Mesh(
@@ -763,6 +771,74 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     if (pendingMove) {
       addVoxelWireframe(pendingMove.from, 0xf59e0b, 0.8);
       addVoxelWireframe(pendingMove.to, 0x22c55e, 0.95);
+
+      // Mostra as casas que a peça na NOVA posição está atacando antes de confirmar a jogada
+      if (!selected && pendingAttacks.length > 0) {
+        const originWorld = coordToWorld3D(pendingMove.to, CELL_SPACING);
+        const attackRayPositions: number[] = [];
+
+        for (const atk of pendingAttacks) {
+          const pos = coordToWorld3D(atk.coord, CELL_SPACING);
+          const color = atk.threatensEnemy ? 0xf43f5e : 0xf97316;
+
+          const cellEdges = new THREE.LineSegments(
+            new THREE.EdgesGeometry(
+              new THREE.BoxGeometry(
+                CELL_SPACING * 0.86,
+                CELL_SPACING * 0.86,
+                CELL_SPACING * 0.86
+              )
+            ),
+            new THREE.LineBasicMaterial({
+              color,
+              transparent: true,
+              opacity: atk.threatensEnemy ? 0.9 : 0.55,
+            })
+          );
+          cellEdges.position.set(pos.x, pos.y, pos.z);
+          refs.highlightsGroup.add(cellEdges);
+
+          const marker = new THREE.Mesh(
+            atk.threatensEnemy
+              ? new THREE.OctahedronGeometry(0.42, 0)
+              : new THREE.BoxGeometry(0.32, 0.32, 0.32),
+            new THREE.MeshBasicMaterial({
+              color,
+              transparent: true,
+              opacity: atk.threatensEnemy ? 0.82 : 0.38,
+            })
+          );
+          marker.position.set(pos.x, pos.y, pos.z);
+          refs.highlightsGroup.add(marker);
+
+          attackRayPositions.push(
+            originWorld.x,
+            originWorld.y,
+            originWorld.z,
+            pos.x,
+            pos.y,
+            pos.z
+          );
+        }
+
+        if (attackRayPositions.length > 0) {
+          const rayGeo = new THREE.BufferGeometry();
+          rayGeo.setAttribute(
+            'position',
+            new THREE.Float32BufferAttribute(attackRayPositions, 3)
+          );
+          refs.highlightsGroup.add(
+            new THREE.LineSegments(
+              rayGeo,
+              new THREE.LineBasicMaterial({
+                color: 0xf97316,
+                transparent: true,
+                opacity: 0.25,
+              })
+            )
+          );
+        }
+      }
     } else if (state.lastMove && !isReplayMode) {
       addVoxelWireframe(state.lastMove.from, 0x6366f1, 0.55);
       addVoxelWireframe(state.lastMove.to, 0x818cf8, 0.9);
@@ -847,6 +923,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     legalMoves,
     inspectMode,
     pendingMove,
+    pendingAttacks,
     isReplayMode,
     state.lastMove,
     state.inCheckSeats,
@@ -911,8 +988,8 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
         </div>
       </div>
 
-      {/* Info da peça selecionada ou inspecionada */}
-      {selected && (
+      {/* Info da peça selecionada, inspecionada ou preview de ataque antes de confirmar */}
+      {selected ? (
         <div
           className={`absolute right-2 sm:right-3 top-14 z-20 px-2.5 py-1.5 rounded-xl glass-panel text-[11px] sm:text-xs font-mono ${
             inspectMode ? 'text-cyan-300 border-cyan-500/40' : 'text-amber-200'
@@ -920,6 +997,21 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
         >
           {inspectLabel ?? formatCoordNotation(selected)} • {legalMoves.length} casas
         </div>
+      ) : (
+        pendingMove &&
+        !isReplayMode && (
+          <div className="absolute right-2 sm:right-3 top-14 z-20 px-2.5 py-1.5 rounded-xl glass-panel border-orange-400/50 text-orange-200 text-[11px] sm:text-xs font-mono">
+            Ataque prévio{' '}
+            {displayBoard[coordKey(pendingMove.to)]
+              ? PIECE_SYMBOLS[displayBoard[coordKey(pendingMove.to)].type]
+              : ''}{' '}
+            • {pendingAttacks.length} casas
+            {pendingAttacks.some((a) => a.threatensEnemy) &&
+              ` (${pendingAttacks.filter((a) => a.threatensEnemy).length} ameaça${
+                pendingAttacks.filter((a) => a.threatensEnemy).length > 1 ? 's' : ''
+              })`}
+          </div>
+        )
       )}
 
       {/* Modal de Promoção de Peão */}
