@@ -142,19 +142,36 @@ export function getFacesForPlayerCount(count: number): FaceIndex[] {
   }
 }
 
+export const MAX_SHRINK_LEVEL = 5; // 5 => cubo 4x4x4 central (5..8)
+
 /**
- * Tabuleiro Cubo Espacial Completo 3D (14x14x14):
- * - Todas as coordenadas em [0..13] em X, Y e Z (cantos expandidos formando um cubo completo).
- * - A posição inicial das peças continua centralizada em [3..10] nas 6 paredes externas.
+ * Tabuleiro Cubo Espacial Completo 3D (14x14x14), respeitando o nível atual da Zona Segura (`shrinkLevel`).
+ * - `shrinkLevel = 0`: [0..13]³ (14x14x14)
+ * - `shrinkLevel = 1`: [1..12]³ (12x12x12)
+ * - ...
+ * - `shrinkLevel = 5`: [5..8]³ (4x4x4)
  */
-export function inBounds(c: Coord): boolean {
+export function inBounds(c: Coord, shrinkLevel = 0): boolean {
+  const min = Math.max(0, Math.min(MAX_SHRINK_LEVEL, shrinkLevel));
+  const max = GRID_SIZE - 1 - min;
   return (
-    c.x >= 0 &&
-    c.x < GRID_SIZE &&
-    c.y >= 0 &&
-    c.y < GRID_SIZE &&
-    c.z >= 0 &&
-    c.z < GRID_SIZE
+    c.x >= min &&
+    c.x <= max &&
+    c.y >= min &&
+    c.y <= max &&
+    c.z >= min &&
+    c.z <= max
+  );
+}
+
+/**
+ * Miolo central 2x2x2 do cubo (coordenadas 6 e 7 em X, Y e Z) usado no modo Rei do Centro.
+ */
+export function isCenterHill(c: Coord): boolean {
+  return (
+    (c.x === 6 || c.x === 7) &&
+    (c.y === 6 || c.y === 7) &&
+    (c.z === 6 || c.z === 7)
   );
 }
 

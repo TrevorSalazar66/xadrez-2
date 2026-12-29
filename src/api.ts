@@ -1,4 +1,4 @@
-import type { Coord, GameState, PieceType, TeamMode } from './engine/types';
+import type { Coord, GameState, PieceType, TeamMode, VictoryRules } from './engine/types';
 
 export interface UserProfile {
   id: string;
@@ -32,6 +32,7 @@ export interface MatchSummary {
   teamMode: TeamMode;
   timeLimitSeconds: number;
   inactivityPercent: number;
+  rules: VictoryRules;
   playerCount: number;
   status: 'waiting' | 'playing' | 'finished';
   isMember: boolean;
@@ -58,6 +59,7 @@ export interface MatchDetails {
   teamMode: TeamMode;
   timeLimitSeconds: number;
   inactivityPercent: number;
+  rules: VictoryRules;
   status: 'waiting' | 'playing' | 'finished';
   winnerUserId: string | null;
   resultSummary: string | null;
@@ -86,6 +88,7 @@ export interface MatchmakingStatus {
     teamMode: TeamMode;
     timeLimitSeconds: number;
     inactivityPercent: number;
+    rules?: VictoryRules;
   };
 }
 
@@ -155,11 +158,18 @@ export const api = {
     maxPlayers: number,
     timeLimitSeconds: number,
     inactivityPercent: number,
-    teamMode: TeamMode = 'ffa'
+    teamMode: TeamMode = 'ffa',
+    rules?: Partial<VictoryRules>
   ) {
     return request<{ match: MatchDetails }>('/api/matches', {
       method: 'POST',
-      body: JSON.stringify({ maxPlayers, timeLimitSeconds, inactivityPercent, teamMode }),
+      body: JSON.stringify({
+        maxPlayers,
+        timeLimitSeconds,
+        inactivityPercent,
+        teamMode,
+        rules,
+      }),
     });
   },
   getMatch(id: string) {
@@ -212,11 +222,18 @@ export const api = {
     maxPlayers: number,
     timeLimitSeconds: number,
     inactivityPercent: number,
-    teamMode: TeamMode = 'ffa'
+    teamMode: TeamMode = 'ffa',
+    rules?: Partial<VictoryRules>
   ) {
     return request<MatchmakingStatus>('/api/matchmaking/join', {
       method: 'POST',
-      body: JSON.stringify({ maxPlayers, timeLimitSeconds, inactivityPercent, teamMode }),
+      body: JSON.stringify({
+        maxPlayers,
+        timeLimitSeconds,
+        inactivityPercent,
+        teamMode,
+        rules,
+      }),
     });
   },
   matchmakingStatus() {

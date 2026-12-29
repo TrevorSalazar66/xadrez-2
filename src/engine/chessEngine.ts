@@ -2,24 +2,62 @@ import {
   CORE_MIN,
   FACES,
   GRID_SIZE,
+  MAX_SHRINK_LEVEL,
   coordKey,
   formatCoordNotation,
   getFacesForPlayerCount,
   inBounds,
+  isCenterHill,
   parseCoordKey,
   sameCoord,
 } from './cubeTopology';
-import type {
-  Coord,
-  GameState,
-  LegalMove,
-  MoveRecord,
-  Piece,
-  PieceType,
-  PlayerState,
-  TeamMode,
-  Vec3,
+import {
+  DEFAULT_VICTORY_RULES,
+  type Coord,
+  type GameState,
+  type LegalMove,
+  type MoveRecord,
+  type Piece,
+  type PieceType,
+  type PlayerState,
+  type TeamMode,
+  type Vec3,
+  type VictoryRules,
 } from './types';
+
+export const PIECE_VALUES: Record<PieceType, number> = {
+  P: 1,
+  N: 3,
+  B: 3,
+  R: 5,
+  Q: 9,
+  K: 0,
+};
+
+export const POINTS_ELIMINATION_ROUNDS = 3;
+export const NO_CAPTURE_SHRINK_ROUNDS = 5;
+export const TIME_SHRINK_FRACTION = 0.15;
+
+export function normalizeVictoryRules(raw?: Partial<VictoryRules> | null): VictoryRules {
+  const margin = Number(raw?.pointsMargin ?? DEFAULT_VICTORY_RULES.pointsMargin);
+  return {
+    kingOfTheHill: Boolean(raw?.kingOfTheHill),
+    fiveChecks: Boolean(raw?.fiveChecks),
+    pointsElimination: Boolean(raw?.pointsElimination),
+    pointsMargin: Number.isInteger(margin) ? Math.max(3, Math.min(30, margin)) : 8,
+  };
+}
+
+export function getPlayerMaterialPoints(
+  board: Record<string, Piece>,
+  seat: number
+): number {
+  let total = 0;
+  for (const p of Object.values(board)) {
+    if (p.owner === seat) total += PIECE_VALUES[p.type];
+  }
+  return total;
+}
 
 // 6 direções ortogonais 3D (Torre / Rainha / Rei)
 const ORTHO_3D: Vec3[] = [
@@ -106,10 +144,12 @@ export function createInitialGameState(
   timeLimitSeconds = 600,
   inactivityPercent = 25,
   now = Date.now(),
-  teamMode: TeamMode = 'ffa'
+  teamMode: TeamMode = 'ffa',
+  rules?: Partial<VictoryRules>
 ): GameState {
   const effectiveTeamMode: TeamMode =
     teamMode === 'teams' && (maxPlayers === 4 || maxPlayers === 6) ? 'teams' : 'ffa';
+  const normalizedRules = normalizeVictoryRules(rules);
   const faces = getTeamFaces(maxPlayers, effectiveTeamMode);
   const sorted = [...playerInfos].sort((a, b) => a.seat - b.seat);
   const timeMs = timeLimitSeconds * 1000;
@@ -172,7 +212,17 @@ export function createInitialGameState(
     teamMode: effectiveTeamMode,
     timeLimitSeconds,
     inactivityPercent,
+    matchStartedAt: now,
     turnStartedAt: now,
+    rules: normalizedRules,
+    shrinkLevel: 0,
+    shrinkWarning: false,
+    shrinkWarningReason: null,
+    pliesWithoutCapture: 0,
+    timeShrinksApplied: 0,
+    checksGiven: {},
+    kothHolders: [],
+    bottomStreak: {},
     players,
     initialBoard: cloneBoard(board),
     board,
@@ -220,9 +270,17 @@ function getPawnCaptureDirs(fwd: Vec3): Vec3[] {
   }));
 }
 
-function isPromotionSquare(coord: Coord, ownerSeat: number, players: PlayerState[]): boolean {
+function isPromotionSquare(
+  coord: Coord,
+  ownerSeat: number,
+  players: PlayerState[],
+  shrinkLevel = 0
+): boolean {
   const zone = FACES[players[ownerSeat].face];
-  return coord[zone.wallAxis] === zone.promoCoord;
+  if (zone.promoCoord === 0) {
+    return coord[zone.wallAxis] <= shrinkLevel;
+  }
+  return coord[zone.wallAxis] >= GRID_SIZE - 1 - shrinkLevel;
 }
 
 /**
@@ -233,7 +291,8 @@ export function isSquareAttacked(
   board: Record<string, Piece>,
   players: PlayerState[],
   target: Coord,
-  defenderSeat: number
+  defenderSeat: number,
+  shrinkLevel = 0
 ): boolean {
   const activeEnemies = new Set(
     players
@@ -249,7 +308,7 @@ export function isSquareAttacked(
         y: target.y + d.y * step,
         z: target.z + d.z * step,
       };
-      if (!inBounds(c)) break;
+      if (!inBounds(c, shrinkLevel)) break;
       const piece = board[coordKey(c)];
       if (piece) {
         if (activeEnemies.has(piece.owner)) {
@@ -269,7 +328,7 @@ export function isSquareAttacked(
         y: target.y + d.y * step,
         z: target.z + d.z * step,
       };
-      if (!inBounds(c)) break;
+      if (!inBounds(c, shrinkLevel)) break;
       const piece = board[coordKey(c)];
       if (piece) {
         if (activeEnemies.has(piece.owner)) {
@@ -288,7 +347,7 @@ export function isSquareAttacked(
       y: target.y + d.y,
       z: target.z + d.z,
     };
-    if (!inBounds(c)) continue;
+    if (!inBounds(c, shrinkLevel)) continue;
     const piece = board[coordKey(c)];
     if (piece && piece.type === 'N' && activeEnemies.has(piece.owner)) {
       return true;
@@ -304,7 +363,7 @@ export function isSquareAttacked(
       y: target.y + d.y,
       z: target.z + d.z,
     };
-    if (!inBounds(c)) continue;
+    if (!inBounds(c, shrinkLevel)) continue;
     const piece = board[coordKey(c)];
     if (piece && piece.type === 'P' && activeEnemies.has(piece.owner)) {
       const fwd = piece.pawnForward ?? FACES[players[piece.owner].face].inward;
@@ -334,11 +393,61 @@ export function findKingSquare(
 export function isPlayerInCheck(
   board: Record<string, Piece>,
   players: PlayerState[],
-  seat: number
+  seat: number,
+  shrinkLevel = 0
 ): boolean {
   const kingSq = findKingSquare(board, seat);
   if (!kingSq) return false;
-  return isSquareAttacked(board, players, kingSq, seat);
+  return isSquareAttacked(board, players, kingSq, seat, shrinkLevel);
+}
+
+/**
+ * Auxílio Visual de Rede de Mate:
+ * Retorna quais casas adjacentes ao Rei de `kingSeat` ainda estão livres para fuga
+ * (dentro da zona segura atual e não atacadas por inimigos).
+ */
+export function getKingEscapeSquares(
+  state: GameState,
+  kingSeat: number,
+  customBoard?: Record<string, Piece>
+): { kingCoord: Coord; free: Coord[]; blocked: Coord[] } | null {
+  const board = customBoard ?? state.board;
+  const kingCoord = findKingSquare(board, kingSeat);
+  if (!kingCoord) return null;
+
+  const shrink = state.shrinkLevel ?? 0;
+  const free: Coord[] = [];
+  const blocked: Coord[] = [];
+  const kingPiece = board[coordKey(kingCoord)];
+  if (!kingPiece) return null;
+
+  const effectivePlayers = state.players.map((p) =>
+    p.status === 'winner' ? { ...p, status: 'active' as const } : p
+  );
+
+  for (const d of ALL_26_DIRS) {
+    const dest: Coord = {
+      x: kingCoord.x + d.x,
+      y: kingCoord.y + d.y,
+      z: kingCoord.z + d.z,
+    };
+    if (!inBounds(dest, shrink)) continue;
+    const occupant = board[coordKey(dest)];
+    if (occupant && areAllies(effectivePlayers, occupant.owner, kingSeat)) {
+      blocked.push(dest);
+      continue;
+    }
+    const nextBoard = cloneBoard(board);
+    delete nextBoard[coordKey(kingCoord)];
+    nextBoard[coordKey(dest)] = { ...kingPiece, hasMoved: true };
+    if (isSquareAttacked(nextBoard, effectivePlayers, dest, kingSeat, shrink)) {
+      blocked.push(dest);
+    } else {
+      free.push(dest);
+    }
+  }
+
+  return { kingCoord, free, blocked };
 }
 
 function generatePseudoLegalMoves(
@@ -348,6 +457,7 @@ function generatePseudoLegalMoves(
 ): LegalMove[] {
   const moves: LegalMove[] = [];
   const board = state.board;
+  const shrink = state.shrinkLevel ?? 0;
   const promoTypes: PieceType[] = ['Q', 'R', 'B', 'N'];
 
   if (piece.type === 'P') {
@@ -359,8 +469,8 @@ function generatePseudoLegalMoves(
       y: from.y + fwd.y,
       z: from.z + fwd.z,
     };
-    if (inBounds(step1) && !board[coordKey(step1)]) {
-      if (isPromotionSquare(step1, piece.owner, state.players)) {
+    if (inBounds(step1, shrink) && !board[coordKey(step1)]) {
+      if (isPromotionSquare(step1, piece.owner, state.players, shrink)) {
         for (const pt of promoTypes) moves.push({ from, to: step1, promotion: pt });
       } else {
         moves.push({ from, to: step1 });
@@ -373,7 +483,7 @@ function generatePseudoLegalMoves(
           y: step1.y + fwd.y,
           z: step1.z + fwd.z,
         };
-        if (inBounds(step2) && !board[coordKey(step2)]) {
+        if (inBounds(step2, shrink) && !board[coordKey(step2)]) {
           moves.push({ from, to: step2 });
         }
       }
@@ -385,7 +495,7 @@ function generatePseudoLegalMoves(
       y: from.y - fwd.y,
       z: from.z - fwd.z,
     };
-    if (inBounds(back1) && !board[coordKey(back1)]) {
+    if (inBounds(back1, shrink) && !board[coordKey(back1)]) {
       moves.push({ from, to: back1 });
     }
 
@@ -396,10 +506,10 @@ function generatePseudoLegalMoves(
         y: from.y + cd.y,
         z: from.z + cd.z,
       };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (target && !areAllies(state.players, target.owner, piece.owner)) {
-        if (isPromotionSquare(dest, piece.owner, state.players)) {
+        if (isPromotionSquare(dest, piece.owner, state.players, shrink)) {
           for (const pt of promoTypes) {
             moves.push({ from, to: dest, promotion: pt, captures: true });
           }
@@ -415,7 +525,7 @@ function generatePseudoLegalMoves(
   if (piece.type === 'N') {
     for (const d of KNIGHT_3D) {
       const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (!target) moves.push({ from, to: dest });
       else if (!areAllies(state.players, target.owner, piece.owner)) {
@@ -428,7 +538,7 @@ function generatePseudoLegalMoves(
   if (piece.type === 'K') {
     for (const d of ALL_26_DIRS) {
       const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (!target) moves.push({ from, to: dest });
       else if (!areAllies(state.players, target.owner, piece.owner)) {
@@ -448,7 +558,7 @@ function generatePseudoLegalMoves(
         y: from.y + d.y * step,
         z: from.z + d.z * step,
       };
-      if (!inBounds(dest)) break;
+      if (!inBounds(dest, shrink)) break;
       const target = board[coordKey(dest)];
       if (!target) {
         moves.push({ from, to: dest });
@@ -488,10 +598,11 @@ export function getLegalMovesForSquare(state: GameState, from: Coord): LegalMove
   const piece = state.board[coordKey(from)];
   if (!piece || piece.owner !== state.turnSeat) return [];
 
+  const shrink = state.shrinkLevel ?? 0;
   const pseudo = generatePseudoLegalMoves(state, from, piece);
   return pseudo.filter((move) => {
     const nextBoard = simulateBoardMove(state, move);
-    return !isPlayerInCheck(nextBoard, state.players, piece.owner);
+    return !isPlayerInCheck(nextBoard, state.players, piece.owner, shrink);
   });
 }
 
@@ -515,13 +626,14 @@ export function getAttackedSquaresForPiece(
   const piece = board[coordKey(from)];
   if (!piece) return [];
 
+  const shrink = state.shrinkLevel ?? 0;
   const attacked: AttackedSquare[] = [];
 
   if (piece.type === 'P') {
     const fwd = piece.pawnForward ?? FACES[state.players[piece.owner].face].inward;
     for (const cd of getPawnCaptureDirs(fwd)) {
       const dest: Coord = { x: from.x + cd.x, y: from.y + cd.y, z: from.z + cd.z };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (target && areAllies(state.players, target.owner, piece.owner)) continue;
       attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
@@ -532,7 +644,7 @@ export function getAttackedSquaresForPiece(
   if (piece.type === 'N') {
     for (const d of KNIGHT_3D) {
       const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (target && areAllies(state.players, target.owner, piece.owner)) continue;
       attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
@@ -543,7 +655,7 @@ export function getAttackedSquaresForPiece(
   if (piece.type === 'K') {
     for (const d of ALL_26_DIRS) {
       const dest: Coord = { x: from.x + d.x, y: from.y + d.y, z: from.z + d.z };
-      if (!inBounds(dest)) continue;
+      if (!inBounds(dest, shrink)) continue;
       const target = board[coordKey(dest)];
       if (target && areAllies(state.players, target.owner, piece.owner)) continue;
       attacked.push({ coord: dest, threatensEnemy: Boolean(target) });
@@ -561,7 +673,7 @@ export function getAttackedSquaresForPiece(
         y: from.y + d.y * step,
         z: from.z + d.z * step,
       };
-      if (!inBounds(dest)) break;
+      if (!inBounds(dest, shrink)) break;
       const target = board[coordKey(dest)];
       if (!target) {
         attacked.push({ coord: dest, threatensEnemy: false });
@@ -590,11 +702,12 @@ export function getInspectionMovesForSquare(
   const piece = board[coordKey(from)];
   if (!piece) return [];
 
+  const shrink = state.shrinkLevel ?? 0;
   const tempState: GameState = { ...state, board };
   const pseudo = generatePseudoLegalMoves(tempState, from, piece);
   return pseudo.filter((move) => {
     const nextBoard = simulateBoardMove(tempState, move);
-    return !isPlayerInCheck(nextBoard, state.players, piece.owner);
+    return !isPlayerInCheck(nextBoard, state.players, piece.owner, shrink);
   });
 }
 
@@ -700,14 +813,246 @@ function checkWinnerState(
   return { finished: false, winnerSeat: null, winnerTeam: null, reason: null };
 }
 
+function computeShrinkWarning(
+  state: Pick<
+    GameState,
+    | 'shrinkLevel'
+    | 'players'
+    | 'pliesWithoutCapture'
+    | 'timeLimitSeconds'
+    | 'matchStartedAt'
+    | 'timeShrinksApplied'
+  >,
+  now: number
+): { warning: boolean; reason: string | null } {
+  const shrink = state.shrinkLevel ?? 0;
+  if (shrink >= MAX_SHRINK_LEVEL) {
+    return { warning: false, reason: null };
+  }
+
+  const activeCount = Math.max(
+    1,
+    state.players.filter((p) => p.status === 'active').length
+  );
+  const pliesNoCap = state.pliesWithoutCapture ?? 0;
+  if (pliesNoCap >= (NO_CAPTURE_SHRINK_ROUNDS - 1) * activeCount) {
+    return {
+      warning: true,
+      reason: `Zona segura fechando: ${Math.floor(pliesNoCap / activeCount)}/${NO_CAPTURE_SHRINK_ROUNDS} rodadas sem captura!`,
+    };
+  }
+
+  const stepMs = state.timeLimitSeconds * 1000 * TIME_SHRINK_FRACTION;
+  const startedAt = state.matchStartedAt ?? now;
+  const elapsedMatchMs = Math.max(0, now - startedAt);
+  const nextThreshold = ((state.timeShrinksApplied ?? 0) + 1) * stepMs;
+  if (stepMs > 0 && elapsedMatchMs >= nextThreshold - stepMs * 0.25) {
+    return {
+      warning: true,
+      reason: 'Zona segura fechando em breve (tempo da partida)!',
+    };
+  }
+
+  return { warning: false, reason: null };
+}
+
+/**
+ * Aplica 1 passo de Colapso Dimensional (Zona Segura):
+ * - Encolhe o cubo em 1 camada de cada lado (14³ -> 12³ -> ... -> 4³).
+ * - Peças fora da zona segura morrem imediatamente.
+ * - Jogadores cujo Rei morreu fora da zona segura são eliminados.
+ */
+function applySafeZoneShrink(
+  board: Record<string, Piece>,
+  players: PlayerState[],
+  currentShrinkLevel: number,
+  maxPlayers: number,
+  teamMode: TeamMode
+): {
+  nextShrinkLevel: number;
+  eliminatedSeats: number[];
+  finished: boolean;
+  isDraw: boolean;
+  winnerSeat: number | null;
+  winnerTeam: 0 | 1 | null;
+  endReason: string | null;
+} {
+  const nextShrinkLevel = Math.min(MAX_SHRINK_LEVEL, currentShrinkLevel + 1);
+  if (nextShrinkLevel === currentShrinkLevel) {
+    return {
+      nextShrinkLevel,
+      eliminatedSeats: [],
+      finished: false,
+      isDraw: false,
+      winnerSeat: null,
+      winnerTeam: null,
+      endReason: null,
+    };
+  }
+
+  // Remove todas as peças fora da nova zona segura
+  for (const key of Object.keys(board)) {
+    if (!inBounds(parseCoordKey(key), nextShrinkLevel)) {
+      delete board[key];
+    }
+  }
+
+  const eliminatedSeats: number[] = [];
+  const activeBefore = players.filter((p) => p.status === 'active');
+  for (const p of activeBefore) {
+    if (!findKingSquare(board, p.seat)) {
+      p.status = 'eliminated';
+      p.eliminationOrder = getNextEliminationOrder(players);
+      eliminatedSeats.push(p.seat);
+      if (maxPlayers > 2) {
+        removePlayerPieces(board, p.seat);
+      }
+    }
+  }
+
+  const remaining = players.filter((p) => p.status === 'active');
+  if (remaining.length === 0) {
+    for (const s of eliminatedSeats) {
+      players[s].status = 'draw';
+    }
+    return {
+      nextShrinkLevel,
+      eliminatedSeats,
+      finished: true,
+      isDraw: true,
+      winnerSeat: null,
+      winnerTeam: null,
+      endReason: 'Colapso Dimensional: todos os Reis restantes foram eliminados fora da zona segura.',
+    };
+  }
+
+  const win = checkWinnerState(players, teamMode);
+  if (win.finished) {
+    return {
+      nextShrinkLevel,
+      eliminatedSeats,
+      finished: true,
+      isDraw: false,
+      winnerSeat: win.winnerSeat,
+      winnerTeam: win.winnerTeam,
+      endReason: `Colapso Dimensional! ${win.reason}`,
+    };
+  }
+
+  return {
+    nextShrinkLevel,
+    eliminatedSeats,
+    finished: false,
+    isDraw: false,
+    winnerSeat: null,
+    winnerTeam: null,
+    endReason: null,
+  };
+}
+
+function awardVictoryToSeatOrTeam(
+  players: PlayerState[],
+  teamMode: TeamMode,
+  winnerSeat: number,
+  reasonPrefix: string
+): { winnerSeat: number; winnerTeam: 0 | 1 | null; endReason: string } {
+  const mover = players[winnerSeat];
+  if (teamMode === 'teams' && mover.team !== null) {
+    const winTeam = mover.team;
+    for (const p of players) {
+      if (p.team === winTeam) p.status = 'winner';
+      else if (p.status === 'active') {
+        p.status = 'eliminated';
+        p.eliminationOrder = getNextEliminationOrder(players);
+      }
+    }
+    const teamName = winTeam === 0 ? 'Equipe Alfa' : 'Equipe Ômega';
+    return {
+      winnerSeat,
+      winnerTeam: winTeam,
+      endReason: `${reasonPrefix} Vitória da ${teamName}!`,
+    };
+  }
+
+  for (const p of players) {
+    if (p.seat === winnerSeat) p.status = 'winner';
+    else if (p.status === 'active') {
+      p.status = 'eliminated';
+      p.eliminationOrder = getNextEliminationOrder(players);
+    }
+  }
+  return {
+    winnerSeat,
+    winnerTeam: null,
+    endReason: `${reasonPrefix} ${mover.username} venceu a partida!`,
+  };
+}
+
 export function evaluateTimeout(
   state: GameState,
   now = Date.now()
 ): { state: GameState; timedOut: boolean } {
   if (state.status !== 'playing') return { state, timedOut: false };
 
-  const current = state.players[state.turnSeat];
-  if (!current || current.status !== 'active') return { state, timedOut: false };
+  let workingBoard = cloneBoard(state.board);
+  let workingPlayers = state.players.map((p) => ({ ...p }));
+  let shrinkLevel = state.shrinkLevel ?? 0;
+  let timeShrinksApplied = state.timeShrinksApplied ?? 0;
+  let turnSeat = state.turnSeat;
+  let mutated = false;
+
+  // 1. Colapso Dimensional por tempo: a cada 15% do tempo máximo da partida
+  const stepMs = state.timeLimitSeconds * 1000 * TIME_SHRINK_FRACTION;
+  const startedAt = state.matchStartedAt ?? state.turnStartedAt;
+  if (stepMs > 0 && shrinkLevel < MAX_SHRINK_LEVEL) {
+    const elapsedMatchMs = Math.max(0, now - startedAt);
+    const expectedTimeShrinks = Math.min(
+      MAX_SHRINK_LEVEL,
+      Math.floor(elapsedMatchMs / stepMs)
+    );
+    while (timeShrinksApplied < expectedTimeShrinks && shrinkLevel < MAX_SHRINK_LEVEL) {
+      timeShrinksApplied++;
+      const res = applySafeZoneShrink(
+        workingBoard,
+        workingPlayers,
+        shrinkLevel,
+        state.maxPlayers,
+        state.teamMode
+      );
+      shrinkLevel = res.nextShrinkLevel;
+      mutated = true;
+
+      if (res.finished) {
+        return {
+          timedOut: true,
+          state: {
+            ...state,
+            board: workingBoard,
+            players: workingPlayers,
+            shrinkLevel,
+            timeShrinksApplied,
+            shrinkWarning: false,
+            shrinkWarningReason: null,
+            inCheckSeats: [],
+            status: 'finished',
+            isDraw: res.isDraw,
+            winnerSeat: res.winnerSeat,
+            winnerTeam: res.winnerTeam,
+            endReason: res.endReason,
+          },
+        };
+      }
+
+      if (workingPlayers[turnSeat]?.status !== 'active') {
+        turnSeat = getNextActiveSeat(workingPlayers, turnSeat);
+      }
+    }
+  }
+
+  const current = workingPlayers[turnSeat];
+  if (!current || current.status !== 'active') {
+    return { state, timedOut: false };
+  }
 
   const elapsed = Math.max(0, now - state.turnStartedAt);
   const inactivityLimitMs =
@@ -715,7 +1060,40 @@ export function evaluateTimeout(
   const remainingAfterElapsed = current.timeRemainingMs - elapsed;
 
   if (elapsed < inactivityLimitMs && remainingAfterElapsed > 0) {
-    return { state, timedOut: false };
+    const warn = computeShrinkWarning(
+      {
+        shrinkLevel,
+        players: workingPlayers,
+        pliesWithoutCapture: state.pliesWithoutCapture ?? 0,
+        timeLimitSeconds: state.timeLimitSeconds,
+        matchStartedAt: startedAt,
+        timeShrinksApplied,
+      },
+      now
+    );
+    if (!mutated && warn.warning === (state.shrinkWarning ?? false) && warn.reason === (state.shrinkWarningReason ?? null)) {
+      return { state, timedOut: false };
+    }
+    const inCheckSeats: number[] = [];
+    for (const p of workingPlayers) {
+      if (p.status === 'active' && isPlayerInCheck(workingBoard, workingPlayers, p.seat, shrinkLevel)) {
+        inCheckSeats.push(p.seat);
+      }
+    }
+    return {
+      timedOut: true,
+      state: {
+        ...state,
+        board: workingBoard,
+        players: workingPlayers,
+        turnSeat,
+        shrinkLevel,
+        timeShrinksApplied,
+        shrinkWarning: warn.warning,
+        shrinkWarningReason: warn.reason,
+        inCheckSeats,
+      },
+    };
   }
 
   const reasonLabel =
@@ -723,37 +1101,51 @@ export function evaluateTimeout(
       ? `tempo total esgotado`
       : `abandono/inatividade (>${state.inactivityPercent}% do tempo em um turno)`;
 
-  const nextBoard = cloneBoard(state.board);
-  const nextPlayers = state.players.map((p) => ({ ...p }));
-  const target = nextPlayers[state.turnSeat];
+  const target = workingPlayers[turnSeat];
   target.status = 'timeout';
   target.timeRemainingMs = Math.max(0, remainingAfterElapsed);
-  target.eliminationOrder = getNextEliminationOrder(nextPlayers);
+  target.eliminationOrder = getNextEliminationOrder(workingPlayers);
 
   if (state.maxPlayers > 2) {
-    removePlayerPieces(nextBoard, state.turnSeat);
+    removePlayerPieces(workingBoard, turnSeat);
   }
 
-  const winCheck = checkWinnerState(nextPlayers, state.teamMode);
-  const turnSeat = winCheck.finished
-    ? state.turnSeat
-    : getNextActiveSeat(nextPlayers, state.turnSeat);
+  const winCheck = checkWinnerState(workingPlayers, state.teamMode);
+  const nextTurnSeat = winCheck.finished
+    ? turnSeat
+    : getNextActiveSeat(workingPlayers, turnSeat);
 
   const inCheckSeats: number[] = [];
-  for (const p of nextPlayers) {
-    if (p.status === 'active' && isPlayerInCheck(nextBoard, nextPlayers, p.seat)) {
+  for (const p of workingPlayers) {
+    if (p.status === 'active' && isPlayerInCheck(workingBoard, workingPlayers, p.seat, shrinkLevel)) {
       inCheckSeats.push(p.seat);
     }
   }
+
+  const warn = computeShrinkWarning(
+    {
+      shrinkLevel,
+      players: workingPlayers,
+      pliesWithoutCapture: state.pliesWithoutCapture ?? 0,
+      timeLimitSeconds: state.timeLimitSeconds,
+      matchStartedAt: startedAt,
+      timeShrinksApplied,
+    },
+    now
+  );
 
   return {
     timedOut: true,
     state: {
       ...state,
-      board: nextBoard,
-      players: nextPlayers,
-      turnSeat,
+      board: workingBoard,
+      players: workingPlayers,
+      turnSeat: nextTurnSeat,
       turnStartedAt: now,
+      shrinkLevel,
+      timeShrinksApplied,
+      shrinkWarning: winCheck.finished ? false : warn.warning,
+      shrinkWarningReason: winCheck.finished ? null : warn.reason,
       drawOffers: state.drawOffers.filter((s) => s !== target.seat),
       inCheckSeats,
       status: winCheck.finished ? 'finished' : 'playing',
@@ -819,9 +1211,25 @@ export function applyMove(
 
   const halfMoveClock =
     movingPiece.type === 'P' || captured ? 0 : state.halfMoveClock + 1;
+  const rules = normalizeVictoryRules(state.rules);
+  let shrinkLevel = state.shrinkLevel ?? 0;
+  let timeShrinksApplied = state.timeShrinksApplied ?? 0;
+  let pliesWithoutCapture = captured ? 0 : (state.pliesWithoutCapture ?? 0) + 1;
+  const checksGiven: Record<number, number> = { ...(state.checksGiven ?? {}) };
+  let kothHolders: number[] = [...(state.kothHolders ?? [])];
+  const bottomStreak: Record<number, number> = { ...(state.bottomStreak ?? {}) };
+  const matchStartedAt = state.matchStartedAt ?? state.turnStartedAt;
 
   let nextState: GameState = {
     ...state,
+    matchStartedAt,
+    rules,
+    shrinkLevel,
+    timeShrinksApplied,
+    pliesWithoutCapture,
+    checksGiven,
+    kothHolders,
+    bottomStreak,
     players: nextPlayers,
     board: nextBoard,
     halfMoveClock,
@@ -833,57 +1241,237 @@ export function applyMove(
 
   const eliminatedSeats: number[] = [];
   let nextTurn = getNextActiveSeat(nextPlayers, state.turnSeat);
-  let safetyCounter = 0;
 
-  while (safetyCounter < nextPlayers.length) {
-    safetyCounter++;
-    const winNow = checkWinnerState(nextPlayers, state.teamMode);
-    if (winNow.finished) {
-      nextState.status = 'finished';
-      nextState.winnerSeat = winNow.winnerSeat;
-      nextState.winnerTeam = winNow.winnerTeam;
-      nextState.endReason = winNow.reason;
-      break;
-    }
-
-    const candidate = nextPlayers[nextTurn];
-    if (candidate.status !== 'active') {
-      nextTurn = getNextActiveSeat(nextPlayers, nextTurn);
-      continue;
-    }
-
-    const candidateMoves = getAllLegalMovesForSeat(
-      { ...nextState, turnSeat: nextTurn },
-      nextTurn
+  // 1. Checa 5 Xeques (se o lance colocou algum inimigo ativo em xeque)
+  if (rules.fiveChecks) {
+    const gaveCheckToEnemy = nextPlayers.some(
+      (p) =>
+        p.status === 'active' &&
+        !areAllies(nextPlayers, p.seat, state.turnSeat) &&
+        isPlayerInCheck(nextBoard, nextPlayers, p.seat, shrinkLevel)
     );
-    if (candidateMoves.length > 0) break;
+    if (gaveCheckToEnemy) {
+      checksGiven[state.turnSeat] = (checksGiven[state.turnSeat] ?? 0) + 1;
+      const totalChecks =
+        state.teamMode === 'teams'
+          ? nextPlayers
+              .filter((p) => areAllies(nextPlayers, p.seat, state.turnSeat))
+              .reduce((sum, p) => sum + (checksGiven[p.seat] ?? 0), 0)
+          : checksGiven[state.turnSeat];
 
-    const inCheck = isPlayerInCheck(nextBoard, nextPlayers, nextTurn);
-    if (inCheck) {
-      candidate.status = 'eliminated';
-      candidate.eliminationOrder = getNextEliminationOrder(nextPlayers);
-      eliminatedSeats.push(nextTurn);
-      if (state.maxPlayers > 2) {
-        removePlayerPieces(nextBoard, nextTurn);
-      }
-      nextTurn = getNextActiveSeat(nextPlayers, nextTurn);
-    } else {
-      const activePlayers = nextPlayers.filter((p) => p.status === 'active');
-      if (activePlayers.length === 2 && state.teamMode === 'ffa') {
+      if (totalChecks >= 5) {
+        const award = awardVictoryToSeatOrTeam(
+          nextPlayers,
+          state.teamMode,
+          state.turnSeat,
+          '5 Xeques atingidos!'
+        );
         nextState.status = 'finished';
-        nextState.isDraw = true;
-        nextState.endReason = `Empate por afogamento (${candidate.username} sem lances legais).`;
-        for (const p of nextPlayers) {
-          if (p.status === 'active') p.status = 'draw';
+        nextState.winnerSeat = award.winnerSeat;
+        nextState.winnerTeam = award.winnerTeam;
+        nextState.endReason = award.endReason;
+      }
+    }
+  }
+
+  // 2. Colapso Dimensional obrigatório: 5 rodadas sem captura OU cada 15% do tempo máximo
+  if (nextState.status === 'playing' && shrinkLevel < MAX_SHRINK_LEVEL) {
+    const activeCount = Math.max(
+      1,
+      nextPlayers.filter((p) => p.status === 'active').length
+    );
+
+    if (pliesWithoutCapture >= NO_CAPTURE_SHRINK_ROUNDS * activeCount) {
+      const shrinkRes = applySafeZoneShrink(
+        nextBoard,
+        nextPlayers,
+        shrinkLevel,
+        state.maxPlayers,
+        state.teamMode
+      );
+      shrinkLevel = shrinkRes.nextShrinkLevel;
+      pliesWithoutCapture = 0;
+      eliminatedSeats.push(...shrinkRes.eliminatedSeats);
+      if (shrinkRes.finished) {
+        nextState.status = 'finished';
+        nextState.isDraw = shrinkRes.isDraw;
+        nextState.winnerSeat = shrinkRes.winnerSeat;
+        nextState.winnerTeam = shrinkRes.winnerTeam;
+        nextState.endReason = shrinkRes.endReason;
+      }
+    }
+
+    const stepMs = state.timeLimitSeconds * 1000 * TIME_SHRINK_FRACTION;
+    if (nextState.status === 'playing' && stepMs > 0 && shrinkLevel < MAX_SHRINK_LEVEL) {
+      const elapsedMatchMs = Math.max(0, now - matchStartedAt);
+      const expectedTimeShrinks = Math.min(
+        MAX_SHRINK_LEVEL,
+        Math.floor(elapsedMatchMs / stepMs)
+      );
+      while (
+        timeShrinksApplied < expectedTimeShrinks &&
+        shrinkLevel < MAX_SHRINK_LEVEL &&
+        nextState.status === 'playing'
+      ) {
+        timeShrinksApplied++;
+        const shrinkRes = applySafeZoneShrink(
+          nextBoard,
+          nextPlayers,
+          shrinkLevel,
+          state.maxPlayers,
+          state.teamMode
+        );
+        shrinkLevel = shrinkRes.nextShrinkLevel;
+        eliminatedSeats.push(...shrinkRes.eliminatedSeats);
+        if (shrinkRes.finished) {
+          nextState.status = 'finished';
+          nextState.isDraw = shrinkRes.isDraw;
+          nextState.winnerSeat = shrinkRes.winnerSeat;
+          nextState.winnerTeam = shrinkRes.winnerTeam;
+          nextState.endReason = shrinkRes.endReason;
         }
-        break;
+      }
+    }
+  }
+
+  // 3. Eliminação por Pontos (opcional): elimina quem fica 3 rodadas seguidas na última posição com déficit >= pointsMargin
+  if (nextState.status === 'playing' && rules.pointsElimination) {
+    const activePlayers = nextPlayers.filter((p) => p.status === 'active');
+    const newPlyCount = state.history.length + 1;
+    if (activePlayers.length >= 2 && newPlyCount % activePlayers.length === 0) {
+      const scored = activePlayers.map((p) => ({
+        seat: p.seat,
+        pts: getPlayerMaterialPoints(nextBoard, p.seat),
+      }));
+      const maxPts = Math.max(...scored.map((s) => s.pts));
+      const minPts = Math.min(...scored.map((s) => s.pts));
+
+      if (maxPts - minPts >= rules.pointsMargin) {
+        for (const s of scored) {
+          if (s.pts === minPts) {
+            bottomStreak[s.seat] = (bottomStreak[s.seat] ?? 0) + 1;
+            if (bottomStreak[s.seat] >= POINTS_ELIMINATION_ROUNDS) {
+              const target = nextPlayers[s.seat];
+              target.status = 'eliminated';
+              target.eliminationOrder = getNextEliminationOrder(nextPlayers);
+              eliminatedSeats.push(s.seat);
+              if (state.maxPlayers > 2) {
+                removePlayerPieces(nextBoard, s.seat);
+              }
+              bottomStreak[s.seat] = 0;
+            }
+          } else {
+            bottomStreak[s.seat] = 0;
+          }
+        }
+        const ptsWin = checkWinnerState(nextPlayers, state.teamMode);
+        if (ptsWin.finished) {
+          nextState.status = 'finished';
+          nextState.winnerSeat = ptsWin.winnerSeat;
+          nextState.winnerTeam = ptsWin.winnerTeam;
+          nextState.endReason = `Eliminação por pontos (déficit ≥ ${rules.pointsMargin} pts)! ${ptsWin.reason}`;
+        }
       } else {
+        for (const s of scored) {
+          bottomStreak[s.seat] = 0;
+        }
+      }
+    }
+  }
+
+  nextState.shrinkLevel = shrinkLevel;
+  nextState.timeShrinksApplied = timeShrinksApplied;
+  nextState.pliesWithoutCapture = pliesWithoutCapture;
+
+  // 4. Verifica xeque-mate / afogamento para o próximo jogador ativo
+  if (nextState.status === 'playing') {
+    let safetyCounter = 0;
+    while (safetyCounter < nextPlayers.length) {
+      safetyCounter++;
+      const winNow = checkWinnerState(nextPlayers, state.teamMode);
+      if (winNow.finished) {
+        nextState.status = 'finished';
+        nextState.winnerSeat = winNow.winnerSeat;
+        nextState.winnerTeam = winNow.winnerTeam;
+        nextState.endReason = winNow.reason;
+        break;
+      }
+
+      const candidate = nextPlayers[nextTurn];
+      if (candidate.status !== 'active') {
+        nextTurn = getNextActiveSeat(nextPlayers, nextTurn);
+        continue;
+      }
+
+      const candidateMoves = getAllLegalMovesForSeat(
+        { ...nextState, turnSeat: nextTurn, shrinkLevel },
+        nextTurn
+      );
+      if (candidateMoves.length > 0) break;
+
+      const inCheck = isPlayerInCheck(nextBoard, nextPlayers, nextTurn, shrinkLevel);
+      if (inCheck) {
         candidate.status = 'eliminated';
         candidate.eliminationOrder = getNextEliminationOrder(nextPlayers);
         eliminatedSeats.push(nextTurn);
-        removePlayerPieces(nextBoard, nextTurn);
+        if (state.maxPlayers > 2) {
+          removePlayerPieces(nextBoard, nextTurn);
+        }
         nextTurn = getNextActiveSeat(nextPlayers, nextTurn);
+      } else {
+        const activePlayers = nextPlayers.filter((p) => p.status === 'active');
+        if (activePlayers.length === 2 && state.teamMode === 'ffa') {
+          nextState.status = 'finished';
+          nextState.isDraw = true;
+          nextState.endReason = `Empate por afogamento (${candidate.username} sem lances legais).`;
+          for (const p of nextPlayers) {
+            if (p.status === 'active') p.status = 'draw';
+          }
+          break;
+        } else {
+          candidate.status = 'eliminated';
+          candidate.eliminationOrder = getNextEliminationOrder(nextPlayers);
+          eliminatedSeats.push(nextTurn);
+          removePlayerPieces(nextBoard, nextTurn);
+          nextTurn = getNextActiveSeat(nextPlayers, nextTurn);
+        }
       }
+    }
+  }
+
+  // 5. Rei do Centro (opcional): se o jogador da próxima vez manteve o Rei no miolo 2x2x2 por 1 rodada sem xeque, vence!
+  if (nextState.status === 'playing' && rules.kingOfTheHill) {
+    kothHolders = kothHolders.filter((seat) => {
+      const p = nextPlayers[seat];
+      if (!p || p.status !== 'active') return false;
+      const kSq = findKingSquare(nextBoard, seat);
+      return Boolean(kSq && isCenterHill(kSq));
+    });
+
+    const moverKing = findKingSquare(nextBoard, state.turnSeat);
+    if (
+      nextPlayers[state.turnSeat]?.status === 'active' &&
+      moverKing &&
+      isCenterHill(moverKing) &&
+      !kothHolders.includes(state.turnSeat)
+    ) {
+      kothHolders.push(state.turnSeat);
+    }
+
+    if (
+      kothHolders.includes(nextTurn) &&
+      !isPlayerInCheck(nextBoard, nextPlayers, nextTurn, shrinkLevel)
+    ) {
+      const award = awardVictoryToSeatOrTeam(
+        nextPlayers,
+        state.teamMode,
+        nextTurn,
+        'Rei do Centro!'
+      );
+      nextState.status = 'finished';
+      nextState.winnerSeat = award.winnerSeat;
+      nextState.winnerTeam = award.winnerTeam;
+      nextState.endReason = award.endReason;
     }
   }
 
@@ -904,10 +1492,25 @@ export function applyMove(
 
   const inCheckSeats: number[] = [];
   for (const p of nextPlayers) {
-    if (p.status === 'active' && isPlayerInCheck(nextBoard, nextPlayers, p.seat)) {
+    if (p.status === 'active' && isPlayerInCheck(nextBoard, nextPlayers, p.seat, shrinkLevel)) {
       inCheckSeats.push(p.seat);
     }
   }
+
+  const warn =
+    nextState.status === 'playing'
+      ? computeShrinkWarning(
+          {
+            shrinkLevel,
+            players: nextPlayers,
+            pliesWithoutCapture,
+            timeLimitSeconds: state.timeLimitSeconds,
+            matchStartedAt,
+            timeShrinksApplied,
+          },
+          now
+        )
+      : { warning: false, reason: null };
 
   const isCheck = inCheckSeats.length > 0;
   const isCheckmate = eliminatedSeats.length > 0;
@@ -935,6 +1538,14 @@ export function applyMove(
   nextState = {
     ...nextState,
     turnSeat: nextTurn,
+    shrinkLevel,
+    timeShrinksApplied,
+    pliesWithoutCapture,
+    shrinkWarning: warn.warning,
+    shrinkWarningReason: warn.reason,
+    checksGiven,
+    kothHolders,
+    bottomStreak,
     inCheckSeats,
     lastMove: moveRecord,
     history: [...state.history, moveRecord],

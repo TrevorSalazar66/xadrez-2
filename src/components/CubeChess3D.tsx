@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   FACES,
   GRID_SIZE,
+  MAX_SHRINK_LEVEL,
   coordKey,
   coordToWorld3D,
   formatCoordNotation,
@@ -14,6 +15,7 @@ import {
 import {
   getAttackedSquaresForPiece,
   getInspectionMovesForSquare,
+  getKingEscapeSquares,
   getLegalMovesForSquare,
 } from '../engine/chessEngine';
 import type {
@@ -447,6 +449,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     piecesGroup: THREE.Group;
     targetsGroup: THREE.Group;
     highlightsGroup: THREE.Group;
+    safeZoneGroup: THREE.Group;
     checkerLayer: THREE.Group;
     lastCheckerY: number;
     targetCamPos: THREE.Vector3 | null;
@@ -539,6 +542,8 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     const piecesGroup = new THREE.Group();
     const targetsGroup = new THREE.Group();
     const highlightsGroup = new THREE.Group();
+    const safeZoneGroup = new THREE.Group();
+    scene.add(safeZoneGroup);
     scene.add(piecesGroup);
     scene.add(targetsGroup);
     scene.add(highlightsGroup);
@@ -550,6 +555,7 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
       piecesGroup,
       targetsGroup,
       highlightsGroup,
+      safeZoneGroup,
       checkerLayer,
       lastCheckerY: 6,
       targetCamPos: null,
@@ -700,6 +706,91 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     };
   }, []);
 
+  // Renderiza Zona Segura (Colapso Dimensional), aviso de fechamento iminente e Miolo Rei do Centro (2x2x2)
+  useEffect(() => {
+    const refs = sceneRefs.current;
+    if (!refs) return;
+
+    disposeGroupChildren(refs.safeZoneGroup);
+    const shrink = state.shrinkLevel ?? 0;
+
+    if (shrink > 0) {
+      const safeSpan = (GRID_SIZE - shrink * 2) * CELL_SPACING;
+      const safeGeo = new THREE.BoxGeometry(safeSpan, safeSpan, safeSpan);
+      refs.safeZoneGroup.add(
+        new THREE.LineSegments(
+          new THREE.EdgesGeometry(safeGeo),
+          new THREE.LineBasicMaterial({
+            color: 0xf97316,
+            transparent: true,
+            opacity: 0.9,
+          })
+        ),
+        new THREE.Mesh(
+          safeGeo,
+          new THREE.MeshBasicMaterial({
+            color: 0xf97316,
+            transparent: true,
+            opacity: 0.03,
+            side: THREE.BackSide,
+            depthWrite: false,
+          })
+        )
+      );
+    }
+
+    // Aviso visual gradual da próxima camada prestes a fechar!
+    if (state.shrinkWarning && shrink < MAX_SHRINK_LEVEL && state.status === 'playing') {
+      const nextSpan = (GRID_SIZE - (shrink + 1) * 2) * CELL_SPACING;
+      const warnGeo = new THREE.BoxGeometry(nextSpan, nextSpan, nextSpan);
+      refs.safeZoneGroup.add(
+        new THREE.LineSegments(
+          new THREE.EdgesGeometry(warnGeo),
+          new THREE.LineBasicMaterial({
+            color: 0xef4444,
+            transparent: true,
+            opacity: 0.95,
+          })
+        ),
+        new THREE.Mesh(
+          warnGeo,
+          new THREE.MeshBasicMaterial({
+            color: 0xef4444,
+            transparent: true,
+            opacity: 0.06,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        )
+      );
+    }
+
+    // Miolo central 2x2x2 dourado para o modo Rei do Centro
+    if (state.rules?.kingOfTheHill) {
+      const hillSpan = 2 * CELL_SPACING;
+      const hillGeo = new THREE.BoxGeometry(hillSpan, hillSpan, hillSpan);
+      refs.safeZoneGroup.add(
+        new THREE.LineSegments(
+          new THREE.EdgesGeometry(hillGeo),
+          new THREE.LineBasicMaterial({
+            color: 0xfacc15,
+            transparent: true,
+            opacity: 0.9,
+          })
+        ),
+        new THREE.Mesh(
+          hillGeo,
+          new THREE.MeshBasicMaterial({
+            color: 0xfacc15,
+            transparent: true,
+            opacity: 0.12,
+            depthWrite: false,
+          })
+        )
+      );
+    }
+  }, [state.shrinkLevel, state.shrinkWarning, state.status, state.rules?.kingOfTheHill]);
+
   // Posiciona o tabuleiro xadrez translúcido 14x14 na camada Y ativa (sem reconstruir geometria!)
   useEffect(() => {
     const refs = sceneRefs.current;
@@ -845,11 +936,52 @@ export const CubeChess3D: React.FC<CubeChess3DProps> = ({
     }
 
     if (!isReplayMode) {
-      for (const checkSeat of state.inCheckSeats) {
-        for (const [key, p] of Object.entries(displayBoard)) {
-          if (p.owner === checkSeat && p.type === 'K') {
-            addVoxelWireframe(parseCoordKey(key), 0xef4444, 0.95);
+      // Auxílio Visual de Rede de Mate: destaca casas de fuga livres de qualquer Rei em xeque
+      // ou de um Rei inimigo diretamente ameaçado no preview de jogada!
+      const mateNetSeats = new Set<number>(state.inCheckSeats);
+      if (pendingMove) {
+        for (const atk of pendingAttacks) {
+          if (!atk.threatensEnemy) continue;
+          const targetPiece = displayBoard[coordKey(atk.coord)];
+          if (targetPiece && targetPiece.type === 'K') {
+            mateNetSeats.add(targetPiece.owner);
           }
+        }
+      }
+
+      for (const kingSeat of mateNetSeats) {
+        const escapeInfo = getKingEscapeSquares(state, kingSeat, displayBoard);
+        if (!escapeInfo) continue;
+
+        addVoxelWireframe(escapeInfo.kingCoord, 0xef4444, 0.95);
+        for (const freeCoord of escapeInfo.free) {
+          const fPos = coordToWorld3D(freeCoord, CELL_SPACING);
+          const ring = new THREE.LineSegments(
+            new THREE.EdgesGeometry(
+              new THREE.BoxGeometry(
+                CELL_SPACING * 0.72,
+                CELL_SPACING * 0.72,
+                CELL_SPACING * 0.72
+              )
+            ),
+            new THREE.LineBasicMaterial({
+              color: 0x22d3ee,
+              transparent: true,
+              opacity: 0.85,
+            })
+          );
+          ring.position.set(fPos.x, fPos.y, fPos.z);
+
+          const dot = new THREE.Mesh(
+            new THREE.SphereGeometry(0.18, 12, 12),
+            new THREE.MeshBasicMaterial({
+              color: 0x22d3ee,
+              transparent: true,
+              opacity: 0.7,
+            })
+          );
+          dot.position.set(fPos.x, fPos.y, fPos.z);
+          refs.highlightsGroup.add(ring, dot);
         }
       }
     }

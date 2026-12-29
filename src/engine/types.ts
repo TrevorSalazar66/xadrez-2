@@ -4,6 +4,20 @@ export type PieceType = 'K' | 'Q' | 'R' | 'B' | 'N' | 'P';
 
 export type TeamMode = 'ffa' | 'teams';
 
+export interface VictoryRules {
+  kingOfTheHill: boolean;
+  fiveChecks: boolean;
+  pointsElimination: boolean;
+  pointsMargin: number; // Diferença mínima de pontos para eliminar o lanterna (ex: 5, 8, 10, 15)
+}
+
+export const DEFAULT_VICTORY_RULES: VictoryRules = {
+  kingOfTheHill: false,
+  fiveChecks: false,
+  pointsElimination: false,
+  pointsMargin: 8,
+};
+
 /**
  * Coordenada volumétrica dentro do Cubo Espacial 3D completo 14x14x14 (0..13 em cada eixo).
  */
@@ -62,7 +76,19 @@ export interface GameState {
   teamMode: TeamMode;
   timeLimitSeconds: number;
   inactivityPercent: number;
+  matchStartedAt: number;
   turnStartedAt: number;
+  rules: VictoryRules;
+  // Colapso Dimensional / Zona Segura (obrigatório em todas as partidas)
+  shrinkLevel: number; // 0 = 14x14x14 (0..13), 1 = 12x12x12 (1..12), ..., 5 = 4x4x4 (5..8)
+  shrinkWarning: boolean;
+  shrinkWarningReason: string | null;
+  pliesWithoutCapture: number;
+  timeShrinksApplied: number;
+  // Rastreamento das condições complementares de vitória
+  checksGiven: Record<number, number>; // seat -> total de xeques aplicados
+  kothHolders: number[]; // seats com o Rei no miolo central 2x2x2 aguardando sobreviver 1 rodada
+  bottomStreak: Record<number, number>; // seat -> rodadas seguidas na última posição com déficit >= pointsMargin
   players: PlayerState[];
   initialBoard: Record<string, Piece>; // Snapshot leve para replay de jogadas passadas
   board: Record<string, Piece>; // key = `${x}:${y}:${z}`

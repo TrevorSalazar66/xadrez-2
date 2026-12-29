@@ -22,8 +22,13 @@ import {
 } from 'lucide-react';
 import { api, type ChatMessage, type MatchDetails } from '../api';
 import { CubeChess3D, type PendingMove } from '../components/CubeChess3D';
-import { FACES, coordKey, formatCoordNotation } from '../engine/cubeTopology';
-import { getBoardAtPly, getTeamFaces } from '../engine/chessEngine';
+import { FACES, GRID_SIZE, coordKey, formatCoordNotation } from '../engine/cubeTopology';
+import {
+  getBoardAtPly,
+  getKingEscapeSquares,
+  getPlayerMaterialPoints,
+  getTeamFaces,
+} from '../engine/chessEngine';
 import type { FaceIndex, Piece, PieceType } from '../engine/types';
 
 interface MatchPageProps {
@@ -317,8 +322,29 @@ export const MatchPage: React.FC<MatchPageProps> = ({
             <h2 className="text-2xl font-bold text-white">Compartilhe a Key da Partida</h2>
             <p className="text-xs text-slate-400 mt-1">
               Relógio: {Math.round(match.timeLimitSeconds / 60)} min • Abandono:{' '}
-              {match.inactivityPercent}% por turno
+              {match.inactivityPercent}% por turno • Zona Segura ativa
             </p>
+            {(match.rules?.kingOfTheHill ||
+              match.rules?.fiveChecks ||
+              match.rules?.pointsElimination) && (
+              <div className="flex flex-wrap justify-center gap-1.5 mt-2">
+                {match.rules.kingOfTheHill && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 text-[11px] font-semibold">
+                    👑 Rei do Centro
+                  </span>
+                )}
+                {match.rules.fiveChecks && (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 text-[11px] font-semibold">
+                    ⚡ 5 Xeques
+                  </span>
+                )}
+                {match.rules.pointsElimination && (
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 text-[11px] font-semibold">
+                    📊 Pontos ≥{match.rules.pointsMargin}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="inline-flex items-center gap-3 px-6 py-4 rounded-2xl bg-slate-900 border border-slate-700">
@@ -452,6 +478,18 @@ export const MatchPage: React.FC<MatchPageProps> = ({
                 Espectador
               </span>
             )}
+            <span
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-mono font-bold border ${
+                state.shrinkWarning
+                  ? 'bg-rose-600/30 border-rose-400 text-rose-200 animate-pulse'
+                  : (state.shrinkLevel ?? 0) > 0
+                  ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                  : 'glass-panel text-slate-300'
+              }`}
+              title="Tamanho atual da Zona Segura do cubo"
+            >
+              Zona {GRID_SIZE - (state.shrinkLevel ?? 0) * 2}³
+            </span>
           </div>
 
           <div className="pointer-events-auto flex flex-col items-end gap-1 max-w-[60%] sm:max-w-none">
@@ -579,6 +617,13 @@ export const MatchPage: React.FC<MatchPageProps> = ({
             </button>
           ))}
         </div>
+
+        {/* Alerta de Zona Segura fechando em breve */}
+        {state.status === 'playing' && state.shrinkWarning && !error && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-rose-600/90 border border-rose-300/60 text-white text-[11px] sm:text-xs font-bold shadow-lg animate-pulse max-w-[90%] text-center">
+            ⚠️ {state.shrinkWarningReason ?? 'Zona segura fechando em breve!'}
+          </div>
+        )}
 
         {error && (
           <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-xl bg-rose-600/90 text-white text-xs font-semibold shadow-lg max-w-[90%] text-center">
@@ -759,6 +804,13 @@ export const MatchPage: React.FC<MatchPageProps> = ({
                   : p.timeRemainingMs;
                 const caps = capturedBySeat[p.seat];
                 const hasCaps = caps && CAPTURE_ORDER.some((t) => (caps[t] ?? 0) > 0);
+                const matPoints = getPlayerMaterialPoints(displayBoard, p.seat);
+                const checksCount = state.checksGiven?.[p.seat] ?? 0;
+                const bottomCount = state.bottomStreak?.[p.seat] ?? 0;
+                const inCenter = state.rules?.kingOfTheHill && state.kothHolders?.includes(p.seat);
+                const escapeCount = inCheck
+                  ? getKingEscapeSquares(state, p.seat, displayBoard)?.free.length ?? 0
+                  : null;
 
                 return (
                   <div
@@ -799,12 +851,27 @@ export const MatchPage: React.FC<MatchPageProps> = ({
                             {inCheck && (
                               <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-300 font-bold">
                                 <ShieldAlert className="w-3 h-3" />
-                                XEQUE
+                                XEQUE{escapeCount !== null ? ` • ${escapeCount} fuga${escapeCount === 1 ? '' : 's'}` : ''}
+                              </span>
+                            )}
+                            {inCenter && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-bold">
+                                👑 Centro
+                              </span>
+                            )}
+                            {state.rules?.fiveChecks && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-200 font-mono font-bold">
+                                ⚡{checksCount}/5
+                              </span>
+                            )}
+                            {state.rules?.pointsElimination && bottomCount > 0 && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-bold">
+                                ⚠️ {bottomCount}/3
                               </span>
                             )}
                           </div>
                           <div className="text-[11px] text-slate-400">
-                            {FACES[p.face].name} •{' '}
+                            {FACES[p.face].name} • {matPoints} pts •{' '}
                             {p.status === 'winner'
                               ? 'Vencedor'
                               : p.status === 'eliminated'

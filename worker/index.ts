@@ -3,11 +3,18 @@ import {
   createInitialGameState,
   evaluateTimeout,
   getTeamFaces,
+  normalizeVictoryRules,
   offerOrAcceptDraw,
   resignPlayer,
 } from '../src/engine/chessEngine';
 import { calculateEloOutcomes } from '../src/engine/elo';
-import type { Coord, GameState, PieceType, TeamMode } from '../src/engine/types';
+import type {
+  Coord,
+  GameState,
+  PieceType,
+  TeamMode,
+  VictoryRules,
+} from '../src/engine/types';
 import {
   generateRandomHex,
   generateRoomKey6,
@@ -52,6 +59,17 @@ function json(data: unknown, status = 200): Response {
 
 function errorJson(message: string, status = 400): Response {
   return json({ error: message }, status);
+}
+
+function parseRulesJson(raw: unknown): VictoryRules {
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      return normalizeVictoryRules(JSON.parse(raw) as Partial<VictoryRules>);
+    } catch {
+      return normalizeVictoryRules(null);
+    }
+  }
+  return normalizeVictoryRules(null);
 }
 
 async function parseBody<T>(req: Request): Promise<T | null> {
@@ -263,6 +281,7 @@ async function getMatchDetails(env: Env, matchId: string, checkTimer = true) {
     teamMode: ((match.team_mode as string) || 'ffa') as TeamMode,
     timeLimitSeconds: Number(match.time_limit_seconds ?? 600),
     inactivityPercent: Number(match.inactivity_percent ?? 25),
+    rules: parseRulesJson(match.rules_json),
     status: match.status as 'waiting' | 'playing' | 'finished',
     winnerUserId: (match.winner_user_id as string | null) ?? null,
     resultSummary: (match.result_summary as string | null) ?? null,
@@ -292,9 +311,11 @@ async function tryFormMatchFromQueue(
   maxPlayers: number,
   teamMode: TeamMode,
   timeLimitSeconds: number,
-  inactivityPercent: number
+  inactivityPercent: number,
+  rules: VictoryRules
 ): Promise<string | null> {
   const now = Date.now();
+  const rulesJson = JSON.stringify(rules);
   await env.DB.prepare(
     `DELETE FROM matchmaking_queue WHERE matched_match_id IS NULL AND last_ping_at < ?`
   )
@@ -319,10 +340,19 @@ async function tryFormMatchFromQueue(
        AND team_mode = ?
        AND time_limit_seconds = ?
        AND inactivity_percent = ?
+       AND rules_json = ?
      ORDER BY ABS(elo - ?) ASC, joined_at ASC
      LIMIT ?`
   )
-    .bind(maxPlayers, teamMode, timeLimitSeconds, inactivityPercent, user.elo, maxPlayers)
+    .bind(
+      maxPlayers,
+      teamMode,
+      timeLimitSeconds,
+      inactivityPercent,
+      rulesJson,
+      user.elo,
+      maxPlayers
+    )
     .all<{ user_id: string; username: string; elo: number }>();
 
   if (!candidates || candidates.length < maxPlayers) {
@@ -379,13 +409,14 @@ async function tryFormMatchFromQueue(
     timeLimitSeconds,
     inactivityPercent,
     now,
-    teamMode
+    teamMode,
+    rules
   );
 
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
-      `INSERT INTO matches (id, room_key, host_user_id, max_players, team_mode, time_limit_seconds, inactivity_percent, status, state_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'playing', ?, ?, ?)`
+      `INSERT INTO matches (id, room_key, host_user_id, max_players, team_mode, time_limit_seconds, inactivity_percent, rules_json, status, state_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'playing', ?, ?, ?)`
     ).bind(
       matchId,
       roomKey,
@@ -394,6 +425,7 @@ async function tryFormMatchFromQueue(
       teamMode,
       timeLimitSeconds,
       inactivityPercent,
+      rulesJson,
       JSON.stringify(initialState),
       now,
       now
@@ -581,6 +613,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       teamMode?: TeamMode;
       timeLimitSeconds?: number;
       inactivityPercent?: number;
+      rules?: Partial<VictoryRules>;
     }>(req);
 
     const maxPlayers = Number(body?.maxPlayers ?? 2);
@@ -588,6 +621,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       body?.teamMode === 'teams' && (maxPlayers === 4 || maxPlayers === 6) ? 'teams' : 'ffa';
     const timeLimitSeconds = Number(body?.timeLimitSeconds ?? 600);
     const inactivityPercent = Number(body?.inactivityPercent ?? 25);
+    const rules = normalizeVictoryRules(body?.rules);
+    const rulesJson = JSON.stringify(rules);
 
     if (!Number.isInteger(maxPlayers) || maxPlayers < 2 || maxPlayers > 6) {
       return errorJson('Escolha entre 2 e 6 jogadores.');
@@ -601,8 +636,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
 
     const now = Date.now();
     await env.DB.prepare(
-      `INSERT INTO matchmaking_queue (user_id, username, elo, max_players, team_mode, time_limit_seconds, inactivity_percent, joined_at, last_ping_at, matched_match_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      `INSERT INTO matchmaking_queue (user_id, username, elo, max_players, team_mode, time_limit_seconds, inactivity_percent, rules_json, joined_at, last_ping_at, matched_match_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
        ON CONFLICT(user_id) DO UPDATE SET
          username = excluded.username,
          elo = excluded.elo,
@@ -610,6 +645,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
          team_mode = excluded.team_mode,
          time_limit_seconds = excluded.time_limit_seconds,
          inactivity_percent = excluded.inactivity_percent,
+         rules_json = excluded.rules_json,
          joined_at = excluded.joined_at,
          last_ping_at = excluded.last_ping_at,
          matched_match_id = NULL`
@@ -622,6 +658,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
         teamMode,
         timeLimitSeconds,
         inactivityPercent,
+        rulesJson,
         now,
         now
       )
@@ -633,7 +670,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       maxPlayers,
       teamMode,
       timeLimitSeconds,
-      inactivityPercent
+      inactivityPercent,
+      rules
     );
 
     if (matchedMatchId) {
@@ -645,16 +683,16 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
 
     const qCount = await env.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM matchmaking_queue
-       WHERE matched_match_id IS NULL AND max_players = ? AND team_mode = ? AND time_limit_seconds = ? AND inactivity_percent = ?`
+       WHERE matched_match_id IS NULL AND max_players = ? AND team_mode = ? AND time_limit_seconds = ? AND inactivity_percent = ? AND rules_json = ?`
     )
-      .bind(maxPlayers, teamMode, timeLimitSeconds, inactivityPercent)
+      .bind(maxPlayers, teamMode, timeLimitSeconds, inactivityPercent, rulesJson)
       .first<{ cnt: number }>();
 
     return json({
       inQueue: true,
       matchedMatchId: null,
       queueCount: Number(qCount?.cnt ?? 1),
-      config: { maxPlayers, teamMode, timeLimitSeconds, inactivityPercent },
+      config: { maxPlayers, teamMode, timeLimitSeconds, inactivityPercent, rules },
     });
   }
 
@@ -691,6 +729,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
     const teamMode = ((entry.team_mode as string) || 'ffa') as TeamMode;
     const timeLimitSeconds = Number(entry.time_limit_seconds);
     const inactivityPercent = Number(entry.inactivity_percent);
+    const rules = parseRulesJson(entry.rules_json);
+    const rulesJson = JSON.stringify(rules);
 
     const matchedMatchId = await tryFormMatchFromQueue(
       env,
@@ -698,7 +738,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       maxPlayers,
       teamMode,
       timeLimitSeconds,
-      inactivityPercent
+      inactivityPercent,
+      rules
     );
 
     if (matchedMatchId) {
@@ -710,16 +751,16 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
 
     const qCount = await env.DB.prepare(
       `SELECT COUNT(*) AS cnt FROM matchmaking_queue
-       WHERE matched_match_id IS NULL AND max_players = ? AND team_mode = ? AND time_limit_seconds = ? AND inactivity_percent = ?`
+       WHERE matched_match_id IS NULL AND max_players = ? AND team_mode = ? AND time_limit_seconds = ? AND inactivity_percent = ? AND rules_json = ?`
     )
-      .bind(maxPlayers, teamMode, timeLimitSeconds, inactivityPercent)
+      .bind(maxPlayers, teamMode, timeLimitSeconds, inactivityPercent, rulesJson)
       .first<{ cnt: number }>();
 
     return json({
       inQueue: true,
       matchedMatchId: null,
       queueCount: Number(qCount?.cnt ?? 1),
-      config: { maxPlayers, teamMode, timeLimitSeconds, inactivityPercent },
+      config: { maxPlayers, teamMode, timeLimitSeconds, inactivityPercent, rules },
     });
   }
 
@@ -738,7 +779,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
     const activeCount = await getActiveMatchCount(env);
 
     const { results: matchRows } = await env.DB.prepare(
-      `SELECT m.id, m.room_key, m.host_user_id, m.max_players, m.team_mode, m.time_limit_seconds, m.inactivity_percent,
+      `SELECT m.id, m.room_key, m.host_user_id, m.max_players, m.team_mode, m.time_limit_seconds, m.inactivity_percent, m.rules_json,
               m.status, m.created_at, m.updated_at,
               u.username AS host_username,
               (SELECT COUNT(*) FROM match_players mp WHERE mp.match_id = m.id) AS player_count,
@@ -763,6 +804,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
         teamMode: (m.team_mode as string) || 'ffa',
         timeLimitSeconds: Number(m.time_limit_seconds ?? 600),
         inactivityPercent: Number(m.inactivity_percent ?? 25),
+        rules: parseRulesJson(m.rules_json),
         playerCount: m.player_count,
         status: m.status,
         isMember: Number(m.is_member) > 0,
@@ -771,7 +813,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  // Criar partida (limite global de 12 + key única de 6 dígitos + config de tempo + equipes 2x2 / 3x3)
+  // Criar partida (limite global de 12 + key única de 6 dígitos + config de tempo + equipes 2x2 / 3x3 + regras opcionais)
   if (method === 'POST' && path === '/api/matches') {
     const user = await getAuthUser(req, env);
     if (!user) return errorJson('Faça login para criar uma partida.', 401);
@@ -781,6 +823,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       teamMode?: TeamMode;
       timeLimitSeconds?: number;
       inactivityPercent?: number;
+      rules?: Partial<VictoryRules>;
     }>(req);
 
     const maxPlayers = Number(body?.maxPlayers ?? 2);
@@ -788,6 +831,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
       body?.teamMode === 'teams' && (maxPlayers === 4 || maxPlayers === 6) ? 'teams' : 'ffa';
     const timeLimitSeconds = Number(body?.timeLimitSeconds ?? 600);
     const inactivityPercent = Number(body?.inactivityPercent ?? 25);
+    const rules = normalizeVictoryRules(body?.rules);
+    const rulesJson = JSON.stringify(rules);
 
     if (!Number.isInteger(maxPlayers) || maxPlayers < 2 || maxPlayers > 6) {
       return errorJson('Escolha entre 2 e 6 jogadores simultâneos.');
@@ -818,8 +863,8 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
 
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO matches (id, room_key, host_user_id, max_players, team_mode, time_limit_seconds, inactivity_percent, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)`
+        `INSERT INTO matches (id, room_key, host_user_id, max_players, team_mode, time_limit_seconds, inactivity_percent, rules_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)`
       ).bind(
         matchId,
         roomKey,
@@ -828,6 +873,7 @@ async function handleApi(req: Request, env: Env): Promise<Response> {
         teamMode,
         timeLimitSeconds,
         inactivityPercent,
+        rulesJson,
         now,
         now
       ),
@@ -1206,7 +1252,8 @@ async function joinMatch(
       updated.timeLimitSeconds,
       updated.inactivityPercent,
       now,
-      updated.teamMode
+      updated.teamMode,
+      updated.rules
     );
 
     await env.DB.prepare(

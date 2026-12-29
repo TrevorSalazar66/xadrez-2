@@ -7,6 +7,7 @@ import {
   getAttackedSquaresForPiece,
   getBoardAtPly,
   getInspectionMovesForSquare,
+  getKingEscapeSquares,
   getLegalMovesForSquare,
   isPlayerInCheck,
   offerOrAcceptDraw,
@@ -267,5 +268,145 @@ assert.equal(teamElo[0].eloDelta, 16);
 assert.equal(teamElo[2].eloDelta, 16);
 assert.equal(teamElo[1].eloDelta, -16);
 assert.equal(teamElo[3].eloDelta, -16);
+
+// 11. Testar Auxílio Visual de Rede de Mate (getKingEscapeSquares)
+const escapeAfterMate = getKingEscapeSquares(afterMate, 1);
+assert.ok(escapeAfterMate && escapeAfterMate.free.length === 0, 'Em xeque-mate, Rei deve ter 0 casas de fuga');
+
+// 12. Testar Colapso Dimensional por tempo (15% do tempo máximo) + morte de peça fora da zona segura
+const shrinkTimeBase = createInitialGameState(
+  2,
+  [
+    { seat: 0, userId: 'u0', username: 'A', elo: 1200 },
+    { seat: 1, userId: 'u1', username: 'B', elo: 1200 },
+  ],
+  600,
+  100, // sem timeout de turno para isolar o teste de zona segura
+  10_000
+);
+// Coloca ambos os Reis no centro seguro (6,6,6) e (7,7,7), e uma Torre de Seat 0 na borda (0,0,0)
+const shrinkSetup = {
+  ...shrinkTimeBase,
+  board: {
+    [coordKey({ x: 6, y: 6, z: 6 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 7, y: 7, z: 7 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 0, y: 0, z: 0 })]: { id: 'r_edge', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+// 15% de 600s = 90s -> após 91s deve fechar para nível 1 (1..12) e matar a Torre em (0,0,0)
+const { state: shrunkByTime, timedOut: shrunkFlag } = evaluateTimeout(shrinkSetup, 10_000 + 91_000);
+assert.equal(shrunkFlag, true);
+assert.equal(shrunkByTime.shrinkLevel, 1, 'Zona segura deve fechar após 15% do tempo');
+assert.equal(shrunkByTime.board[coordKey({ x: 0, y: 0, z: 0 })], undefined, 'Peça fora da zona segura deve morrer');
+
+// 13. Testar Colapso Dimensional após 5 rodadas sem captura (com aviso na 4ª rodada)
+let droughtState = {
+  ...shrinkSetup,
+  board: {
+    [coordKey({ x: 6, y: 6, z: 6 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 8, y: 8, z: 8 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 0, y: 0, z: 0 })]: { id: 'r_edge', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+let t = 11_000;
+for (let round = 0; round < 5; round++) {
+  const k0From = round % 2 === 0 ? { x: 6, y: 6, z: 6 } : { x: 6, y: 6, z: 7 };
+  const k0To = round % 2 === 0 ? { x: 6, y: 6, z: 7 } : { x: 6, y: 6, z: 6 };
+  const k1From = round % 2 === 0 ? { x: 8, y: 8, z: 8 } : { x: 8, y: 8, z: 9 };
+  const k1To = round % 2 === 0 ? { x: 8, y: 8, z: 9 } : { x: 8, y: 8, z: 8 };
+  droughtState = applyMove(droughtState, k0From, k0To, undefined, (t += 1000)).state;
+  droughtState = applyMove(droughtState, k1From, k1To, undefined, (t += 1000)).state;
+  if (round === 3) {
+    assert.equal(droughtState.shrinkWarning, true, 'Na 4ª rodada sem captura deve aparecer aviso visual');
+  }
+}
+assert.equal(droughtState.shrinkLevel, 1, 'Na 5ª rodada sem captura deve fechar a zona segura');
+assert.equal(droughtState.board[coordKey({ x: 0, y: 0, z: 0 })], undefined, 'Peça na borda deve morrer no fechamento por 5 rodadas');
+
+// 14. Testar Rei do Centro (sobreviver 1 rodada no miolo 2x2x2 sem xeque)
+const kothBase = createInitialGameState(
+  2,
+  [
+    { seat: 0, userId: 'u0', username: 'A', elo: 1200 },
+    { seat: 1, userId: 'u1', username: 'B', elo: 1200 },
+  ],
+  600,
+  100,
+  10_000,
+  'ffa',
+  { kingOfTheHill: true }
+);
+const kothSetup = {
+  ...kothBase,
+  board: {
+    [coordKey({ x: 6, y: 6, z: 5 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 10, y: 10, z: 10 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+  },
+};
+const kothStep1 = applyMove(kothSetup, { x: 6, y: 6, z: 5 }, { x: 6, y: 6, z: 6 }, undefined, 12_000).state;
+assert.equal(kothStep1.status, 'playing', 'Entrar no centro ainda exige sobreviver 1 rodada');
+const kothStep2 = applyMove(kothStep1, { x: 10, y: 10, z: 10 }, { x: 10, y: 10, z: 9 }, undefined, 14_000).state;
+assert.equal(kothStep2.status, 'finished', 'Manter o Rei no centro por 1 rodada sem xeque deve vencer');
+assert.equal(kothStep2.winnerSeat, 0);
+
+// 15. Testar 5 Xeques
+const fiveChkBase = createInitialGameState(
+  2,
+  [
+    { seat: 0, userId: 'u0', username: 'A', elo: 1200 },
+    { seat: 1, userId: 'u1', username: 'B', elo: 1200 },
+  ],
+  600,
+  100,
+  10_000,
+  'ffa',
+  { fiveChecks: true }
+);
+const fiveChkSetup = {
+  ...fiveChkBase,
+  checksGiven: { 0: 4 },
+  board: {
+    [coordKey({ x: 10, y: 10, z: 10 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 5, y: 5, z: 5 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+    [coordKey({ x: 5, y: 5, z: 8 })]: { id: 'r0', type: 'R' as const, owner: 0, hasMoved: true },
+  },
+};
+// Move a torre para (5,5,7) dando o 5º xeque
+const after5thCheck = applyMove(fiveChkSetup, { x: 5, y: 5, z: 8 }, { x: 5, y: 5, z: 7 }, undefined, 12_000).state;
+assert.equal(after5thCheck.status, 'finished', '5º xeque deve encerrar a partida com vitória');
+assert.equal(after5thCheck.winnerSeat, 0);
+
+// 16. Testar Eliminação por Pontos (lanterna por 3 rodadas seguidas com déficit >= 8 pts)
+const ptsBase = createInitialGameState(
+  2,
+  [
+    { seat: 0, userId: 'u0', username: 'A', elo: 1200 },
+    { seat: 1, userId: 'u1', username: 'B', elo: 1200 },
+  ],
+  600,
+  100,
+  10_000,
+  'ffa',
+  { pointsElimination: true, pointsMargin: 8 }
+);
+let ptsState = {
+  ...ptsBase,
+  board: {
+    [coordKey({ x: 6, y: 6, z: 6 })]: { id: 'k0', type: 'K' as const, owner: 0, hasMoved: true },
+    [coordKey({ x: 6, y: 8, z: 6 })]: { id: 'q0', type: 'Q' as const, owner: 0, hasMoved: true }, // 9 pts vs 0 pts
+    [coordKey({ x: 10, y: 10, z: 10 })]: { id: 'k1', type: 'K' as const, owner: 1, hasMoved: true },
+  },
+};
+let pt = 11_000;
+for (let r = 0; r < 3; r++) {
+  const k0f = r % 2 === 0 ? { x: 6, y: 6, z: 6 } : { x: 6, y: 6, z: 7 };
+  const k0t = r % 2 === 0 ? { x: 6, y: 6, z: 7 } : { x: 6, y: 6, z: 6 };
+  const k1f = r % 2 === 0 ? { x: 10, y: 10, z: 10 } : { x: 10, y: 10, z: 9 };
+  const k1t = r % 2 === 0 ? { x: 10, y: 10, z: 9 } : { x: 10, y: 10, z: 10 };
+  ptsState = applyMove(ptsState, k0f, k0t, undefined, (pt += 1000)).state;
+  ptsState = applyMove(ptsState, k1f, k1t, undefined, (pt += 1000)).state;
+}
+assert.equal(ptsState.status, 'finished', 'Ficar 3 rodadas seguidas com déficit >= 8 pts deve eliminar o lanterna');
+assert.equal(ptsState.winnerSeat, 0);
 
 console.log('✓ Todos os testes do Cubo Espacial 3D completo (14x14x14) passaram com sucesso!');

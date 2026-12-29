@@ -16,7 +16,7 @@ import {
 import { api, type MatchSummary, type MatchmakingStatus } from '../api';
 import { FACES } from '../engine/cubeTopology';
 import { getTeamFaces } from '../engine/chessEngine';
-import type { TeamMode } from '../engine/types';
+import { DEFAULT_VICTORY_RULES, type TeamMode, type VictoryRules } from '../engine/types';
 
 interface LobbyPageProps {
   onOpenMatch: (matchId: string) => void;
@@ -37,6 +37,8 @@ const INACTIVITY_OPTIONS = [
   { pct: 100, label: '100%' },
 ];
 
+const POINTS_MARGIN_OPTIONS = [5, 8, 10, 15];
+
 export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
   const [matches, setMatches] = useState<MatchSummary[]>([]);
   const [activeCount, setActiveCount] = useState(0);
@@ -54,6 +56,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
   const [teamMode, setTeamMode] = useState<TeamMode>('ffa');
   const [timeLimitSeconds, setTimeLimitSeconds] = useState(600);
   const [inactivityPercent, setInactivityPercent] = useState(25);
+  const [createRules, setCreateRules] = useState<VictoryRules>({ ...DEFAULT_VICTORY_RULES });
   const [creating, setCreating] = useState(false);
 
   // Modal de "Procurar Partida" (matchmaking por configuração + ELO similar)
@@ -62,6 +65,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
   const [mmTeamMode, setMmTeamMode] = useState<TeamMode>('ffa');
   const [mmTime, setMmTime] = useState(600);
   const [mmInactivity, setMmInactivity] = useState(25);
+  const [mmRules, setMmRules] = useState<VictoryRules>({ ...DEFAULT_VICTORY_RULES });
   const [mmStatus, setMmStatus] = useState<MatchmakingStatus | null>(null);
   const [mmBusy, setMmBusy] = useState(false);
 
@@ -116,7 +120,13 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
     setError(null);
     setMmBusy(true);
     try {
-      const res = await api.joinMatchmaking(mmPlayers, mmTime, mmInactivity, mmTeamMode);
+      const res = await api.joinMatchmaking(
+        mmPlayers,
+        mmTime,
+        mmInactivity,
+        mmTeamMode,
+        mmRules
+      );
       setMmStatus(res);
       if (res.matchedMatchId) {
         setShowSearch(false);
@@ -165,7 +175,8 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
         maxPlayers,
         timeLimitSeconds,
         inactivityPercent,
-        teamMode
+        teamMode,
+        createRules
       );
       setShowCreate(false);
       onOpenMatch(res.match.id);
@@ -381,6 +392,27 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
                         {Math.round(m.timeLimitSeconds / 60)}m • {m.inactivityPercent}%
                       </span>
                     </div>
+                    {(m.rules?.kingOfTheHill ||
+                      m.rules?.fiveChecks ||
+                      m.rules?.pointsElimination) && (
+                      <div className="flex flex-wrap gap-1 mt-2">
+                        {m.rules.kingOfTheHill && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[10px] font-semibold">
+                            👑 Rei do Centro
+                          </span>
+                        )}
+                        {m.rules.fiveChecks && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 text-[10px] font-semibold">
+                            ⚡ 5 Xeques
+                          </span>
+                        )}
+                        {m.rules.pointsElimination && (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 text-[10px] font-semibold">
+                            📊 Pontos ≥{m.rules.pointsMargin}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <button
@@ -545,6 +577,69 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-200">
+                Condições de Vitória Extras (Opcionais)
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={createRules.kingOfTheHill}
+                    onChange={(e) =>
+                      setCreateRules((r) => ({ ...r, kingOfTheHill: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-amber-500"
+                  />
+                  <span>👑 Rei do Centro (manter Rei no miolo 2×2×2 por 1 rodada)</span>
+                </label>
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={createRules.fiveChecks}
+                    onChange={(e) =>
+                      setCreateRules((r) => ({ ...r, fiveChecks: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-rose-500"
+                  />
+                  <span>⚡ 5 Xeques (vence quem aplicar 5 xeques)</span>
+                </label>
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={createRules.pointsElimination}
+                    onChange={(e) =>
+                      setCreateRules((r) => ({ ...r, pointsElimination: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-cyan-500"
+                  />
+                  <span>📊 Eliminação por Pontos (lanterna por 3 rodadas)</span>
+                </label>
+                {createRules.pointsElimination && (
+                  <div className="pl-6 flex items-center gap-1.5 pt-1">
+                    <span className="text-[11px] text-slate-400">Diferença:</span>
+                    {POINTS_MARGIN_OPTIONS.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setCreateRules((r) => ({ ...r, pointsMargin: m }))}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
+                          createRules.pointsMargin === m
+                            ? 'bg-cyan-600 border-cyan-400 text-white'
+                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        +{m} pts
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-orange-300/90 pt-1 border-t border-slate-800">
+                🔥 Zona Segura (Colapso Dimensional) sempre ativa: fecha a cada 5 rodadas sem captura ou 15% do tempo.
+              </p>
             </div>
 
             <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3">
@@ -717,6 +812,65 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ onOpenMatch }) => {
                     {opt.label}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-2">
+              <div className="text-xs font-semibold text-slate-200">
+                Condições Extras (Opcionais)
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mmRules.kingOfTheHill}
+                    onChange={(e) =>
+                      setMmRules((r) => ({ ...r, kingOfTheHill: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-amber-500"
+                  />
+                  <span>👑 Rei do Centro</span>
+                </label>
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mmRules.fiveChecks}
+                    onChange={(e) =>
+                      setMmRules((r) => ({ ...r, fiveChecks: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-rose-500"
+                  />
+                  <span>⚡ 5 Xeques</span>
+                </label>
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mmRules.pointsElimination}
+                    onChange={(e) =>
+                      setMmRules((r) => ({ ...r, pointsElimination: e.target.checked }))
+                    }
+                    className="rounded border-slate-600 bg-slate-800 text-cyan-500"
+                  />
+                  <span>📊 Eliminação por Pontos</span>
+                </label>
+                {mmRules.pointsElimination && (
+                  <div className="pl-6 flex items-center gap-1.5 pt-1">
+                    {POINTS_MARGIN_OPTIONS.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setMmRules((r) => ({ ...r, pointsMargin: m }))}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
+                          mmRules.pointsMargin === m
+                            ? 'bg-emerald-600 border-emerald-400 text-white'
+                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        +{m} pts
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
